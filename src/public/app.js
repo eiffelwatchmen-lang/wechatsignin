@@ -17,6 +17,7 @@ const pendingFixedPrizes = new Set();
 let pendingCheckinStatus = false;
 let qrInteraction = null;
 let qrSaving = false;
+const screenMusic = { audio: null, enabled: true, phase: 'background', url: '', track: '' };
 const checkinUiState = {
   initialized: false,
   editing: false,
@@ -77,10 +78,7 @@ function connectSocket() {
     state = { accessRole: previous.accessRole, hasSettingsAccess: previous.hasSettingsAccess, ...nextState };
     const path = window.location.pathname;
     if (path === '/screen/checkin' && (qrInteraction || qrSaving)) return;
-    if (path === '/screen/checkin' && document.querySelector('.checkin-display-page')
-        && previous.accessRole === state.accessRole && previous.checkinUrl === state.checkinUrl
-        && JSON.stringify(previous.config) === JSON.stringify(state.config)
-        && JSON.stringify(previous.attendees) === JSON.stringify(state.attendees)) return;
+    if (path === '/screen/checkin' && syncCheckinQrLayout(previous)) return;
     if (path === '/admin' && activeAdminTab === 'prizes' && syncPrizeEditors(previous)) return;
     if (path === '/admin' && activeAdminTab === 'settings' && document.querySelector('#adminPanel')
         && previous.accessRole === state.accessRole && previous.hasSettingsAccess === state.hasSettingsAccess) {
@@ -99,6 +97,9 @@ function connectSocket() {
 
 function render({ arrivals = new Set() } = {}) {
   const path = window.location.pathname;
+  if (!['/screen', '/screen/checkin', '/screen/lottery'].includes(path) || !hasRole('screen')) {
+    screenMusic.audio?.pause();
+  }
   if (path !== '/screen/checkin') {
     stopSpatialRotation();
     document.querySelectorAll('.fly-card').forEach((card) => card.remove());
@@ -569,7 +570,7 @@ function renderScreenToolbar(mode) {
     </nav>
     <div class="screen-tools">
       <button class="ghost icon-button" id="fullscreenButton" aria-label="全屏" title="全屏">${screenIcon('maximize')}</button>
-      <button class="ghost icon-button" id="musicButton" aria-label="音乐" title="音乐" ${state.config.musicUrl ? '' : 'disabled'}>${screenIcon('music-2')}</button>
+      <button class="ghost icon-button" id="musicButton" aria-label="音乐" title="音乐" ${hasScreenMusic(mode) ? '' : 'disabled'}>${screenIcon('music-2')}</button>
       ${state.deployment === 'public' ? `<button class="ghost icon-button" id="logoutButton" aria-label="退出登录" title="退出登录">${screenIcon('log-out')}</button>` : ''}
     </div>
   </footer>`;
@@ -577,11 +578,11 @@ function renderScreenToolbar(mode) {
 
 function renderCheckinScreen(arrivals = new Set()) {
   disposeDrawScene();
+  screenMusic.phase = 'background';
   const config = state.config || {};
   const qrSize = clampQrSize(config.qrSize || 106);
   const qrX = clampScreenPosition(config.qrPosition?.x, Math.max(window.innerWidth - qrSize - 16, 36), qrSize + 10, 'x');
   const qrY = clampScreenPosition(config.qrPosition?.y, 28, qrSize + 46, 'y');
-  const recent = state.attendees.slice(-6).reverse();
   app.innerHTML = `
     <main class="screen-page checkin-display-page" style="--checkin-qr-clearance:${Math.max(90, qrY + qrSize + 46)}px;">
       ${renderScreenBrand()}
@@ -590,7 +591,6 @@ function renderCheckinScreen(arrivals = new Set()) {
         <strong>${config.checkinEnabled === false ? '签到已暂停' : '微信扫码签到'}</strong>
         <button type="button" class="qr-resize-handle" aria-label="调整二维码大小" title="调整二维码大小">${screenIcon('move-diagonal-2')}</button>
       </div>
-      ${config.musicUrl ? `<audio id="screenAudio" src="${escapeHtml(config.musicUrl)}" loop></audio>` : ''}
       <div class="screen-content checkin-display-content">
         <header class="screen-title checkin-display-title">
           <span class="screen-section-label">现场签到</span>
@@ -600,20 +600,12 @@ function renderCheckinScreen(arrivals = new Set()) {
         <section class="checkin-display-wall" aria-label="签到头像墙">
           <div id="avatarStage" class="avatar-stage ${escapeHtml(config.wallMode || 'orbit')}"></div>
         </section>
-        <section class="recent-checkins" aria-label="最近签到">
-          <h2>最近签到</h2>
-          <div class="recent-checkin-list">${recent.length ? recent.map((attendee) => `
-            <div class="recent-checkin-item${arrivals.has(attendee.id) ? ' checkin-arrival' : ''}" data-checkin-id="${escapeHtml(attendee.id)}">
-              <img src="${escapeHtml(attendee.avatar || makeAvatarDataUrl(attendee.name))}" alt="" />
-              <strong>${escapeHtml(attendee.name || attendee.nickname || '微信嘉宾')}</strong>
-            </div>`).join('') : '<span class="checkin-waiting">等待嘉宾入场</span>'}
-          </div>
-        </section>
         ${renderScreenToolbar('checkin')}
       </div>
     </main>`;
   paintAvatarStage();
   bindScreenEvents();
+  syncScreenMusic();
   window.lucide?.createIcons();
 }
 
@@ -631,7 +623,6 @@ function renderScreen() {
     <main class="screen-page lottery-display-page">
       <div class="screen-tech-lines" aria-hidden="true"><i></i><i></i><i></i></div>
       ${renderScreenBrand()}
-      ${config.musicUrl ? `<audio id="screenAudio" src="${escapeHtml(config.musicUrl)}" loop></audio>` : ''}
       <button id="drawStopButton" class="draw-stop-button" type="button">
         ${screenIcon('square')}
         <strong>停止抽奖</strong>
@@ -698,6 +689,7 @@ function renderScreen() {
     </main>
   `;
   bindScreenEvents();
+  syncScreenMusic();
   window.lucide?.createIcons();
 }
 
@@ -739,7 +731,19 @@ function applyQrLayout(card, layout) {
   card.closest('.checkin-display-page')?.style.setProperty('--checkin-qr-clearance', `${Math.max(90, layout.qrPosition.y + layout.qrSize + 46)}px`);
 }
 
-async function saveQrLayout(layout) {
+function syncCheckinQrLayout(previous) {
+  const card = document.querySelector('.qr-card');
+  if (!card || !document.querySelector('.checkin-display-page')) return false;
+  const { qrPosition: previousPosition, qrSize: previousSize, ...previousConfig } = previous.config;
+  const { qrPosition: currentPosition, qrSize: currentSize, ...currentConfig } = state.config;
+  if (previous.accessRole !== state.accessRole || previous.checkinUrl !== state.checkinUrl
+      || JSON.stringify(previousConfig) !== JSON.stringify(currentConfig)
+      || JSON.stringify(previous.attendees) !== JSON.stringify(state.attendees)) return false;
+  applyQrLayout(card, qrLayout(currentSize, currentPosition?.x, currentPosition?.y));
+  return true;
+}
+
+async function saveQrLayout(layout, previousState = { ...state }) {
   const previous = { qrPosition: state.config.qrPosition, qrSize: state.config.qrSize };
   state.config = { ...state.config, ...layout };
   qrSaving = true;
@@ -751,11 +755,11 @@ async function saveQrLayout(layout) {
     toast(error.message);
   } finally {
     qrSaving = false;
-    if (location.pathname === '/screen/checkin') {
+    if (location.pathname === '/screen/checkin' && !syncCheckinQrLayout(previousState)) {
       const focus = document.activeElement?.closest('.qr-resize-handle') ? '.qr-resize-handle'
         : document.activeElement?.closest('.qr-card') ? '.qr-card' : null;
       renderCheckinScreen();
-      if (focus) document.querySelector(focus)?.focus();
+      if (focus) document.querySelector(focus)?.focus({ preventScroll: true });
     }
   }
 }
@@ -768,6 +772,7 @@ function bindQrLayout() {
     const rect = card.getBoundingClientRect();
     qrInteraction = {
       pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      previousState: { ...state },
       left: rect.left, top: rect.top, size: rect.width,
       resizing: Boolean(event.target.closest('.qr-resize-handle')),
       layout: qrLayout(rect.width, rect.left, rect.top), moved: false
@@ -775,6 +780,7 @@ function bindQrLayout() {
     card.setPointerCapture(event.pointerId);
     card.classList.add('is-adjusting');
     event.preventDefault();
+    event.stopPropagation();
   });
   card.addEventListener('pointermove', (event) => {
     const drag = qrInteraction;
@@ -787,13 +793,14 @@ function bindQrLayout() {
       ? qrLayout(drag.size + Math.max(dx, dy), drag.left, drag.top)
       : qrLayout(drag.size, drag.left + dx, drag.top + dy);
     applyQrLayout(card, drag.layout);
+    event.preventDefault();
   });
   const finish = (event) => {
     const drag = qrInteraction;
     if (!drag || event.pointerId !== drag.pointerId) return;
     qrInteraction = null;
     card.classList.remove('is-adjusting');
-    if (event.type === 'pointerup' && drag.moved) saveQrLayout(drag.layout);
+    if (event.type === 'pointerup' && drag.moved) saveQrLayout(drag.layout, drag.previousState);
     else renderCheckinScreen();
   };
   card.addEventListener('pointerup', finish);
@@ -872,7 +879,7 @@ function paintAvatarStage(attendeePool = state.attendees) {
   stage.style.setProperty('--avatar-label-max', `${Math.max(avatarSize + 22, 64)}px`);
   const avoidRect = getStageAvoidRect(stage, width, height);
   if (spatial) {
-    paintSpatialAvatarStage(stage, attendees, visualMode, width, height, avoidRect, drawingSphere);
+    paintSpatialAvatarStage(stage, attendees, visualMode, width, height, drawingSphere);
     return;
   }
   const sphereBounds = visualMode === 'sphere' ? getSphereBounds(width, height, avoidRect) : null;
@@ -911,12 +918,10 @@ function paintAvatarStage(attendeePool = state.attendees) {
   }).join('');
 }
 
-function paintSpatialAvatarStage(stage, attendees, mode, width, height, avoidRect, drawing) {
-  const usableWidth = avoidRect && avoidRect.top < height * 0.48 && avoidRect.left > width * 0.55
-    ? avoidRect.left : width;
-  const centerX = usableWidth / 2;
+function paintSpatialAvatarStage(stage, attendees, mode, width, height, drawing) {
+  const centerX = width / 2;
   const centerY = height * (drawing ? 0.45 : 0.49);
-  const radius = Math.min(usableWidth * 0.36, height * (drawing ? 0.29 : 0.36));
+  const radius = Math.min(width * 0.36, height * (drawing ? 0.29 : 0.36));
   const size = Math.max(14, Math.min(drawing ? 62 : 68, radius * 1.55 / Math.sqrt(attendees.length), radius * 0.48));
   stage.style.setProperty('--scene-x', `${centerX}px`);
   stage.style.setProperty('--scene-y', `${centerY}px`);
@@ -1233,6 +1238,64 @@ function textPositions(count, width, height, text) {
   });
 }
 
+function screenMusicUrl(mode, phase = screenMusic.phase) {
+  const config = state.config || {};
+  if (mode === 'checkin') return config.checkinMusicUrl ?? config.musicUrl ?? '';
+  if (phase === 'drawing') return config.drawMusicUrl || '';
+  if (phase === 'result') return config.resultMusicUrl || '';
+  return config.lotteryMusicUrl ?? config.musicUrl ?? '';
+}
+
+function hasScreenMusic(mode) {
+  return mode === 'checkin' ? Boolean(screenMusicUrl(mode))
+    : ['background', 'drawing', 'result'].some((phase) => screenMusicUrl(mode, phase));
+}
+
+function updateMusicButton() {
+  const button = document.querySelector('#musicButton');
+  if (!button) return;
+  const playing = screenMusic.audio && !screenMusic.audio.paused;
+  button.setAttribute('aria-pressed', String(Boolean(playing)));
+  button.setAttribute('aria-label', playing ? '暂停音乐' : '播放音乐');
+  button.title = playing ? '暂停音乐' : '播放音乐';
+}
+
+async function syncScreenMusic() {
+  const mode = window.location.pathname === '/screen/checkin' ? 'checkin' : 'lottery';
+  const url = screenMusicUrl(mode);
+  if (!url) {
+    screenMusic.audio?.pause();
+    screenMusic.url = '';
+    screenMusic.track = '';
+    updateMusicButton();
+    return;
+  }
+  if (!screenMusic.audio) {
+    // The player lives outside #app so live updates and QR saves cannot replace it.
+    const audio = document.createElement('audio');
+    audio.id = 'screenAudio';
+    audio.preload = 'auto';
+    for (const event of ['play', 'pause', 'ended']) audio.addEventListener(event, updateMusicButton);
+    document.body.appendChild(audio);
+    screenMusic.audio = audio;
+  }
+  const audio = screenMusic.audio;
+  const track = `${mode}:${mode === 'checkin' ? 'background' : screenMusic.phase}:${url}`;
+  if (screenMusic.track !== track) {
+    audio.pause();
+    audio.src = url;
+    screenMusic.url = url;
+    screenMusic.track = track;
+  }
+  audio.loop = mode === 'checkin' || screenMusic.phase !== 'result';
+  if (screenMusic.enabled) {
+    if (audio.paused && !audio.ended) {
+      try { await audio.play(); } catch { /* A first user gesture may be required by the browser. */ }
+    }
+  } else audio.pause();
+  updateMusicButton();
+}
+
 function bindScreenEvents() {
   bindQrLayout();
   document.querySelectorAll('[data-screen-path]').forEach((link) => {
@@ -1247,10 +1310,10 @@ function bindScreenEvents() {
     else document.exitFullscreen?.();
   });
   document.querySelector('#musicButton')?.addEventListener('click', async () => {
-    const audio = document.querySelector('#screenAudio');
-    if (!audio) return;
-    if (audio.paused) await audio.play();
-    else audio.pause();
+    const audio = screenMusic.audio;
+    screenMusic.enabled = !audio || audio.paused;
+    if (audio?.ended && screenMusic.enabled) audio.currentTime = 0;
+    await syncScreenMusic();
   });
   bindLogout();
   document.querySelector('#openWinnerBookButton')?.addEventListener('click', showWinnerBookModal);
@@ -1306,6 +1369,8 @@ function startDraw() {
   drawState.count = Math.max(1, Math.min(Number(document.querySelector('#screenCount')?.value) || 1, remainingCount));
   drawState.railTick = 0;
   drawState.activeAnimation = ['orbit', 'sphere', 'wall', 'text'].includes(prize.animation) ? prize.animation : 'sphere';
+  screenMusic.phase = 'drawing';
+  syncScreenMusic();
   const spherical = drawState.activeAnimation === 'sphere';
   setDrawEffects(true, drawState.activeAnimation);
   paintAvatarStage(drawState.candidates);
@@ -1349,11 +1414,13 @@ async function stopDraw() {
     screenUiState.selectedPrizeId = result.prize.id;
     drawState.rolling = false;
     drawState.stopping = false;
+    screenMusic.phase = 'result';
     renderScreen();
     showWinnerModal(result.prize, result.winners);
   } catch (err) {
     drawState.rolling = false;
     drawState.stopping = false;
+    screenMusic.phase = 'background';
     renderScreen();
     toast(err.message);
   }
@@ -1502,14 +1569,19 @@ function updateDrawFocusRail(centerAttendee) {
   const pool = drawState.candidates.filter((item) => item.id !== centerAttendee.id);
   const sideItems = [];
   const used = new Set([centerAttendee.id]);
-  while (pool.length && sideItems.length < 4) {
+  const count = Math.min(Math.max(1, drawState.count), drawState.candidates.length);
+  while (pool.length && sideItems.length < count - 1) {
     const item = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
     if (!used.has(item.id)) {
       used.add(item.id);
       sideItems.push(item);
     }
   }
-  const items = [sideItems[0], sideItems[1], centerAttendee, sideItems[2], sideItems[3]].filter(Boolean);
+  const middle = Math.floor(count / 2);
+  const items = [...sideItems.slice(0, middle), centerAttendee, ...sideItems.slice(middle)];
+  const columns = Math.min(count, window.innerWidth <= 720 ? 4 : 8);
+  rail.style.setProperty('--focus-columns', String(columns));
+  rail.style.setProperty('--focus-width', `${Math.max(160, columns * 106 + 40)}px`);
   rail.innerHTML = `
     <div class="focus-rail-inner">
       ${items.map((item) => `
@@ -1533,6 +1605,8 @@ function syncOrbitDepth() {
 }
 
 function showWinnerModal(prize, winners) {
+  screenMusic.phase = 'result';
+  syncScreenMusic();
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   mask.innerHTML = `
@@ -1560,7 +1634,11 @@ function showWinnerModal(prize, winners) {
     </section>
   `;
   document.body.appendChild(mask);
-  mask.querySelectorAll('[data-close-modal]').forEach((button) => button.addEventListener('click', () => mask.remove()));
+  mask.querySelectorAll('[data-close-modal]').forEach((button) => button.addEventListener('click', () => {
+    mask.remove();
+    screenMusic.phase = 'background';
+    syncScreenMusic();
+  }));
   window.lucide?.createIcons();
 }
 
@@ -1684,7 +1762,7 @@ function updateAdminStats() {
 
 function renderAdminPanel(arrivals) {
   if (activeAdminTab === 'prizes') return renderPrizePanel();
-  if (activeAdminTab === 'settings') return state.hasSettingsAccess ? renderSettingsPanel() : renderSettingsUnlockPanel();
+  if (activeAdminTab === 'settings') return renderSettingsPanel();
   if (activeAdminTab === 'exports') return renderExportPanel();
   return renderCheckinPanel(arrivals);
 }
@@ -1877,36 +1955,6 @@ async function changeFixedWinner(editor, attendeeId, add) {
   }
 }
 
-function renderSettingsUnlockPanel() {
-  return `<section class="panel">
-    <div class="panel-title"><h2>大屏设置</h2></div>
-    <form id="settingsUnlockForm" class="form-grid settings-unlock-form">
-      <label>大屏设置密码<input name="settingsPassword" type="password" autocomplete="current-password" required /></label>
-      <div class="toolbar"><button type="submit">${screenIcon('lock-keyhole-open')}解锁设置</button></div>
-      <div id="settingsUnlockError" class="error-text" role="alert"></div>
-    </form>
-  </section>`;
-}
-
-async function unlockSettings(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const button = form.querySelector('button[type="submit"]');
-  if (button.disabled) return;
-  const error = form.querySelector('#settingsUnlockError');
-  button.disabled = true;
-  error.textContent = '';
-  try {
-    await api('/api/login', { method: 'POST', body: { role: 'settings', password: form.elements.settingsPassword.value } });
-    await refreshState();
-    if (window.location.pathname === '/admin' && activeAdminTab === 'settings') renderAdmin();
-  } catch (err) {
-    error.textContent = err.message;
-  } finally {
-    button.disabled = false;
-  }
-}
-
 function modeOption(value, label, current) {
   return `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`;
 }
@@ -1917,7 +1965,6 @@ function renderSettingsPanel() {
     <section class="panel">
       <div class="panel-title">
         <h2>大屏设置</h2>
-        <button type="button" class="secondary" id="lockSettingsButton">${screenIcon('lock-keyhole')}锁定设置</button>
       </div>
       <form id="settingsForm" class="form-grid">
         <div class="grid-2">
@@ -1946,10 +1993,17 @@ function renderSettingsPanel() {
             </select>
           </label>
         </div>
-        <div class="grid-2">
-          <label>上传 Logo<input name="logo" type="file" accept="image/*" /></label>
-          <label>上传背景音乐<input name="music" type="file" accept="audio/*" /></label>
-        </div>
+        <label>上传 Logo<input name="logo" type="file" accept="image/*" /></label>
+        <fieldset class="settings-layout">
+          <legend>大屏音乐</legend>
+          <div class="grid-2 music-settings">
+            ${[['checkinMusic', '签到背景音乐'], ['lotteryMusic', '抽奖背景音乐'], ['drawMusic', '抽奖中音乐'], ['resultMusic', '抽奖揭晓音乐']].map(([field, label]) => {
+              const url = config[`${field}Url`] ?? (['checkinMusic', 'lotteryMusic'].includes(field) ? config.musicUrl : '');
+              return `<div><label>${label}<input name="${field}" type="file" accept="audio/*" /></label>
+                <audio data-music-preview="${field}" controls preload="none" ${url ? `src="${escapeHtml(url)}"` : 'hidden'} aria-label="试听${label}"></audio></div>`;
+            }).join('')}
+          </div>
+        </fieldset>
         <fieldset class="settings-layout">
           <legend>大屏布局</legend>
           <div class="grid-2">
@@ -2030,17 +2084,7 @@ function renderExportPanel() {
 }
 
 function bindAdminEvents() {
-  document.querySelector('#settingsUnlockForm')?.addEventListener('submit', unlockSettings);
   document.querySelector('#settingsForm')?.addEventListener('submit', saveSettings);
-  document.querySelector('#lockSettingsButton')?.addEventListener('click', async () => {
-    try {
-      await api('/api/logout', { method: 'POST', body: { role: 'settings' } });
-      state.hasSettingsAccess = false;
-      if (window.location.pathname === '/admin' && activeAdminTab === 'settings') renderAdmin();
-    } catch (error) {
-      toast(error.message);
-    }
-  });
   document.querySelector('#toggleCheckinButton')?.addEventListener('click', async () => {
     if (pendingCheckinStatus) return;
     pendingCheckinStatus = true;
@@ -2166,9 +2210,13 @@ async function saveSettings(event) {
   error.textContent = '';
   try {
     const logoFile = form.get('logo');
-    const musicFile = form.get('music');
     const logoUrl = logoFile?.size ? (await uploadFile(logoFile, 'logo')).url : state.config.logoUrl || '';
-    const musicUrl = musicFile?.size ? (await uploadFile(musicFile, 'music')).url : state.config.musicUrl || '';
+    const music = {};
+    for (const field of ['checkinMusic', 'lotteryMusic', 'drawMusic', 'resultMusic']) {
+      const file = form.get(field);
+      music[`${field}Url`] = file?.size ? (await uploadFile(file, 'music')).url
+        : state.config[`${field}Url`] ?? (['checkinMusic', 'lotteryMusic'].includes(field) ? state.config.musicUrl || '' : '');
+    }
     const body = {
       eventTitle: form.get('eventTitle'),
       subtitle: form.get('subtitle'),
@@ -2177,7 +2225,7 @@ async function saveSettings(event) {
       wallText: form.get('wallText'),
       theme: form.get('theme'),
       logoUrl,
-      musicUrl,
+      ...music,
       logoPosition: { x: Number(form.get('logoX')), y: Number(form.get('logoY')) },
       qrPosition: { x: Number(form.get('qrX')), y: Number(form.get('qrY')) },
       qrSize: Number(form.get('qrSize')),
@@ -2188,6 +2236,13 @@ async function saveSettings(event) {
     if (form.get('screenPassword')) body.screenPassword = form.get('screenPassword');
     const saved = await api('/api/config', { method: 'PUT', body });
     state.config = saved.config;
+    settings.querySelectorAll('[data-music-preview]').forEach((audio) => {
+      const url = state.config[`${audio.dataset.musicPreview}Url`];
+      audio.pause();
+      if (url) audio.src = url;
+      else audio.removeAttribute('src');
+      audio.hidden = !url;
+    });
     settings.querySelectorAll('input[type="password"], input[type="file"]').forEach((input) => { input.value = ''; });
     toast('设置已保存');
   } catch (err) {

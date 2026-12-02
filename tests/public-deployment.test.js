@@ -226,7 +226,12 @@ test('staff sessions are server-side and role permissions are distinct', async (
   assert.equal((await request('/api/reset', { method: 'POST', cookie: screenCookie, body: { scope: 'all' } })).status, 403);
   assert.equal((await request('/api/config', { method: 'PUT', cookie: screenCookie, body: { eventTitle: '修改' } })).status, 403);
   assert.equal((await request('/api/config', { method: 'PUT', cookie: screenCookie, body: { qrSize: 140 } })).status, 403);
-  assert.equal((await request('/api/config', { method: 'PUT', cookie: adminCookie, body: { qrSize: 140 } })).status, 403);
+  assert.equal((await request('/api/config', { method: 'PUT', cookie: adminCookie, body: { qrSize: 140, checkinMusicUrl:'/qd.mp3', lotteryMusicUrl:'/cj.mp3', drawMusicUrl:'/cjing.mp3', resultMusicUrl:'/cjend.mp3' } })).status, 200);
+  const musicConfig = (await (await request('/api/state', { cookie: adminCookie })).json()).config;
+  assert.equal(musicConfig.checkinMusicUrl, '/qd.mp3');
+  assert.equal(musicConfig.lotteryMusicUrl, '/cj.mp3');
+  assert.equal(musicConfig.drawMusicUrl, '/cjing.mp3');
+  assert.equal(musicConfig.resultMusicUrl, '/cjend.mp3');
   assert.equal((await login('settings', adminPassword)).status, 401);
   assert.equal((await login('settings', screenPassword)).status, 401);
   const settingsCookie = cookieFrom(await login('settings', settingsPassword), 'settings');
@@ -235,7 +240,7 @@ test('staff sessions are server-side and role permissions are distinct', async (
   assert.equal(settings.accessRole, null);
   assert.deepEqual(settings.attendees, []);
   assert.equal((await request('/api/export/checkins.xlsx', { cookie: settingsCookie })).status, 403);
-  assert.equal((await request('/api/upload/logo', { method: 'POST', cookie: adminCookie })).status, 403);
+  assert.equal((await request('/api/upload/logo', { method: 'POST', cookie: adminCookie })).status, 400);
   const logo = new FormData();
   logo.append('file', new Blob([Buffer.from('test')], { type: 'image/png' }), 'logo.png');
   const uploaded = await request('/api/upload/logo', { method: 'POST', cookie: settingsCookie, body: logo });

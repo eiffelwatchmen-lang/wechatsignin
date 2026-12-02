@@ -335,17 +335,17 @@ test('local attendees can enter the draw and administrators can export their pho
   assert.ok((await exported.arrayBuffer()).byteLength > 100);
 });
 
-test('display settings require their own session on the LAN', async () => {
+test('admins can manage display settings without a second login; screen accounts cannot', async () => {
   const screenCookie = await login('screen');
   assert.equal((await json('/api/config', { qrSize: 140 }, 'PUT')).status, 401);
   assert.equal((await json('/api/config', { qrSize: 140 }, 'PUT', screenCookie)).status, 403);
-  assert.equal((await json('/api/config', { qrSize: 140 }, 'PUT', adminCookie)).status, 403);
+  assert.equal((await json('/api/config', { qrSize: 140 }, 'PUT', adminCookie)).status, 200);
   assert.equal((await json('/api/reset', { scope: 'all' }, 'POST', adminCookie)).status, 403);
   assert.equal((await json('/api/login', { role: 'settings', password: 'admin123' })).status, 401);
   assert.equal((await json('/api/login', { role: 'settings', password: 'screen123' })).status, 401);
   assert.equal((await json('/api/config', { adminPassword: 'changed' }, 'PUT', settingsCookie)).status, 403);
   assert.equal((await json('/api/config', { screenPassword: 'settings123' }, 'PUT', `${adminCookie}; ${settingsCookie}`)).status, 400);
-  assert.equal((await json('/api/upload/logo', {}, 'POST', adminCookie)).status, 403);
+  assert.equal((await json('/api/upload/logo', {}, 'POST', adminCookie)).status, 400);
   const result = await json('/api/config', { qrSize: 140, qrPosition: { x: 860, y: 36 } }, 'PUT', settingsCookie);
   assert.equal(result.status, 200);
   assert.equal(result.body.config.qrSize, 140);
@@ -357,7 +357,26 @@ test('display settings require their own session on the LAN', async () => {
   assert.equal((await json('/api/logout', { role: 'settings' }, 'POST', cookies)).status, 200);
   const loggedOut = await (await fetch(server.url + '/api/state', { headers: { Cookie: cookies } })).json();
   assert.equal(loggedOut.accessRole, 'admin');
-  assert.equal(loggedOut.hasSettingsAccess, false);
+  assert.equal(loggedOut.hasSettingsAccess, true);
+});
+
+test('four independent music files can be uploaded and saved by the admin', async () => {
+  const music = {};
+  for (const field of ['checkinMusicUrl', 'lotteryMusicUrl', 'drawMusicUrl', 'resultMusicUrl']) {
+    const data = new FormData();
+    data.append('file', new Blob(['ID3-reference-audio'], { type: 'audio/mpeg' }), `${field}.mp3`);
+    const response = await fetch(server.url + '/api/upload/music', { method:'POST', headers:{ Cookie:adminCookie }, body:data });
+    assert.equal(response.status, 200);
+    music[field] = (await response.json()).url;
+  }
+  assert.equal(new Set(Object.values(music)).size, 4);
+  const before = await state();
+  assert.equal((await json('/api/config', music, 'PUT', adminCookie)).status, 200);
+  const saved = await state();
+  for (const [field, url] of Object.entries(music)) assert.equal(saved.config[field], url);
+  assert.deepEqual(saved.attendees, before.attendees);
+  assert.deepEqual(saved.winners, before.winners);
+  assert.deepEqual(saved.prizes, before.prizes);
 });
 
 test('signing in and saving a prize never adds presets; explicit additions and removals stay scoped to that prize', async () => {

@@ -386,7 +386,7 @@ app.get('/api/state', (req, res) => {
   res.json({
     ...publicState(req),
     accessRole: staffAccess.session(req)?.role || null,
-    hasSettingsAccess: Boolean(settingsAccess.session(req))
+    hasSettingsAccess: staffAccess.session(req)?.role === 'admin' || Boolean(settingsAccess.session(req))
   });
 });
 
@@ -491,8 +491,8 @@ function requireAdminSession(req, res, next) {
 
 function requireSettingsSession(req, res, next) {
   res.set('Cache-Control', 'no-store');
-  if (!settingsAccess.session(req)) {
-    return res.status(staffAccess.session(req) ? 403 : 401).json({ message: '请使用大屏设置密码登录' });
+  if (staffAccess.session(req)?.role !== 'admin' && !settingsAccess.session(req)) {
+    return res.status(staffAccess.session(req) ? 403 : 401).json({ message: '请使用后台密码登录' });
   }
   if (allowLanOrigin(req, res)) next();
 }
@@ -527,6 +527,9 @@ app.put('/api/config', requireSettingsSession, (req, res) => {
   if ('subtitle' in body) next.subtitle = cleanText(body.subtitle, 120);
   if ('logoUrl' in body) next.logoUrl = cleanText(body.logoUrl, 500);
   if ('musicUrl' in body) next.musicUrl = cleanText(body.musicUrl, 500);
+  for (const field of ['checkinMusicUrl', 'lotteryMusicUrl', 'drawMusicUrl', 'resultMusicUrl']) {
+    if (field in body) next[field] = cleanText(body[field], 500);
+  }
   if ('theme' in body) next.theme = cleanText(body.theme, 40) || 'celebration';
   if (!publicAccess && ['local', 'wechat'].includes(body.checkinMode)) next.checkinMode = body.checkinMode;
   if ('wallMode' in body) next.wallMode = ['orbit', 'sphere', 'wall', 'text'].includes(body.wallMode) ? body.wallMode : next.wallMode;

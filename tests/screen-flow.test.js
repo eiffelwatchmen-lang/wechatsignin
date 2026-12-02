@@ -118,21 +118,19 @@ test('QR saves use the limited layout endpoint and restore the layout after a fa
   assert.equal(ui.run('qrSaving'), false);
 });
 
-test('settings stay inside the admin shell and unlock with a separate password', () => {
+test('settings stay inside the admin shell without a second password', () => {
   const ui = browser('/admin');
   ui.run(`state.accessRole = 'admin'; activeAdminTab = 'settings';`);
   ui.context.render();
   assert.match(ui.app.innerHTML, /class="admin-shell"/);
   assert.match(ui.app.innerHTML, /data-tab="settings" class="active"/);
-  assert.match(ui.app.innerHTML, /id="settingsUnlockForm"/);
-  assert.match(ui.app.innerHTML, /大屏设置密码/);
-  assert.doesNotMatch(ui.app.innerHTML, /id="settingsForm"|href="\/screen\/settings"/);
-  ui.run(`state.hasSettingsAccess = true;`);
-  ui.context.render();
   assert.match(ui.app.innerHTML, /id="settingsForm"/);
   assert.match(ui.app.innerHTML, /name="qrSize"/);
   assert.match(ui.app.innerHTML, /name="logoX"/);
-  assert.match(ui.app.innerHTML, /锁定设置/);
+  assert.doesNotMatch(ui.app.innerHTML, /settingsUnlockForm|大屏设置密码|锁定设置/);
+  for (const field of ['checkinMusic', 'lotteryMusic', 'drawMusic', 'resultMusic']) {
+    assert.match(ui.app.innerHTML, new RegExp(`name="${field}" type="file"`));
+  }
   assert.doesNotMatch(ui.app.innerHTML, /class="settings-page"|href="\/screen\/settings"/);
 });
 
@@ -173,15 +171,16 @@ test('the winner presentation never labels a fixed winner', () => {
   assert.doesNotMatch(ui.masks[0].innerHTML, /内定|winner-fixed/);
 });
 
-test('only new arrivals animate, both in the live check-in list and the admin table', () => {
+test('recent check-ins are removed while the wall, count and admin arrival animation remain', () => {
   const live = browser('/screen/checkin');
   live.context.render();
   assert.doesNotMatch(live.app.innerHTML, /checkin-arrival/);
   live.context.connectSocket();
   const next = live.run(`({ ...state, attendees: [...state.attendees, { id: 'new', name: '新签到来宾' }] })`);
   live.events.get('state')(next);
-  assert.match(live.app.innerHTML, /recent-checkin-item checkin-arrival" data-checkin-id="new"/);
-  assert.equal((live.app.innerHTML.match(/checkin-arrival/g) || []).length, 1);
+  assert.doesNotMatch(live.app.innerHTML, /最近签到|recent-checkin/);
+  assert.match(live.app.innerHTML, /<strong>4<\/strong> 位/);
+  assert.match(live.app.innerHTML, /签到头像墙/);
   live.events.get('state')(next);
   assert.doesNotMatch(live.app.innerHTML, /checkin-arrival/);
   const admin = browser('/admin');
@@ -205,6 +204,71 @@ test('the check-in sphere projects rotating avatars with depth', () => {
   assert.ok(front.opacity > back.opacity);
   assert.ok(front.depth > back.depth);
   assert.ok(front.scale > 1.5 && back.scale < 0.8);
+});
+
+test('sphere and orbit geometry do not depend on the QR position or size', () => {
+  for (const mode of ['sphere', 'orbit']) {
+    for (const count of [1, 5, 200]) {
+      const ui = browser('/screen/checkin');
+      const properties = {};
+      const nodes = Array.from({ length: count }, () => ({ style: {} }));
+      const stage = {
+        clientWidth: 1440, clientHeight: 900,
+        getBoundingClientRect: () => ({ left:0, top:0, right:1440, bottom:900 }),
+        classList: { add() {}, remove() {}, toggle() {} },
+        style: { setProperty: (key, value) => { properties[key] = value; } },
+        querySelectorAll: () => nodes
+      };
+      ui.selectors.set('#avatarStage', stage);
+      ui.run(`state.config.wallMode = '${mode}'; state.attendees = Array.from({length:${count}}, (_, i) => ({id:String(i), name:'来宾'+i}));`);
+      let initial;
+      for (const rect of [null, {left:30, top:20, right:230, bottom:254}, {left:1100, top:20, right:1420, bottom:374}, {left:750, top:10, right:1230, bottom:524}]) {
+        if (rect) ui.selectors.set('.qr-card', { getBoundingClientRect: () => rect });
+        else ui.selectors.delete('.qr-card');
+        ui.context.paintAvatarStage();
+        const geometry = { x:properties['--scene-x'], y:properties['--scene-y'], diameter:properties['--scene-diameter'], size:properties['--avatar-size'], transforms:nodes.map(node => node.style.transform) };
+        if (!initial) initial = geometry;
+        else assert.deepEqual(geometry, initial);
+      }
+      assert.equal(properties['--scene-x'], '720px');
+    }
+  }
+});
+
+test('QR saves and remote layout updates preserve the running scene, including rollback', async () => {
+  const ui = browser('/screen/checkin');
+  const properties = {};
+  const page = { style: { setProperty() {} } };
+  const card = { style: { setProperty: (key, value) => { properties[key] = value; } }, closest: () => page };
+  ui.selectors.set('.qr-card', card);
+  ui.selectors.set('.checkin-display-page', page);
+  ui.context.location = { pathname: '/screen/checkin' };
+  let renders = 0;
+  ui.context.renderCheckinScreen = () => { renders += 1; };
+  ui.context.api = async (url, options) => options.body;
+  ui.context.toast = () => {};
+  ui.run('spatialRotationFrame = 42;');
+  await ui.context.saveQrLayout({ qrSize:220, qrPosition:{x:1000,y:80} });
+  assert.equal(card.style.left, '1000px');
+  assert.equal(properties['--qr-size'], '220px');
+  assert.equal(renders, 0);
+  ui.context.connectSocket();
+  ui.events.get('state')(ui.run('({...state, config:{...state.config, qrPosition:{x:20,y:80}}})'));
+  assert.equal(card.style.left, '20px');
+  assert.equal(renders, 0);
+  ui.context.api = async () => { throw new Error('Save failed'); };
+  await ui.context.saveQrLayout({ qrSize:320, qrPosition:{x:900,y:80} });
+  assert.equal(card.style.left, '20px');
+  assert.equal(properties['--qr-size'], '220px');
+  assert.equal(ui.run('spatialRotationFrame'), 42);
+  assert.equal(renders, 0);
+  ui.events.get('state')(ui.run('({...state, attendees:[...state.attendees,{id:"new",name:"新来宾"}]})'));
+  assert.equal(renders, 1);
+  const beforeDrag = ui.run('({...state})');
+  ui.run('state = {...state, attendees:[...state.attendees,{id:"during-drag",name:"拖动时签到"}]};');
+  ui.context.api = async (url, options) => options.body;
+  await ui.context.saveQrLayout({ qrSize:220, qrPosition:{x:1000,y:80} }, beforeDrag);
+  assert.equal(renders, 2);
 });
 
 test('check-in defaults to orbit without switching modes at participant-count thresholds', () => {
@@ -399,5 +463,94 @@ test('empty data renders useful page states', () => {
   assert.match(ui.app.innerHTML, /暂无奖项/);
   assert.match(ui.app.innerHTML, /id="drawButton" disabled/);
   ui.context.renderCheckinScreen();
-  assert.match(ui.app.innerHTML, /等待嘉宾入场/);
+  assert.match(ui.app.innerHTML, /<strong>0<\/strong> 位/);
+  assert.doesNotMatch(ui.app.innerHTML, /最近签到/);
+});
+
+test('the focus rail follows draw count and never duplicates a candidate', () => {
+  const ui = browser();
+  const properties = {};
+  const rail = { innerHTML: '', style: { setProperty: (key, value) => { properties[key] = value; } } };
+  ui.selectors.set('#drawFocusRail', rail);
+  ui.run(`drawState.rolling = true; drawState.candidates = Array.from({length:12}, (_, i) => ({ id:String(i), name:'来宾'+i }));`);
+  for (const count of [1, 2, 8, 20]) {
+    ui.run(`drawState.count = ${count}; updateDrawFocusRail(drawState.candidates[0]);`);
+    assert.equal((rail.innerHTML.match(/class="focus-card /g) || []).length, Math.min(count, 12));
+    assert.equal(properties['--focus-columns'], String(Math.min(count, 8)));
+    assert.equal((rail.innerHTML.match(/<strong>来宾0<\/strong>/g) || []).length, 1);
+  }
+  ui.run(`window.innerWidth = 390; drawState.count = 8; updateDrawFocusRail(drawState.candidates[0]);`);
+  assert.equal(properties['--focus-columns'], '4');
+});
+
+function mockAudio(ui) {
+  const audio = { paused: true, ended: false, plays: 0, pauses: 0,
+    addEventListener() {},
+    async play() { this.paused = false; this.plays += 1; },
+    pause() { this.paused = true; this.pauses += 1; }
+  };
+  const create = ui.context.document.createElement;
+  ui.context.document.createElement = (tag) => tag === 'audio' ? audio : create(tag);
+  return audio;
+}
+
+test('music persists across QR saves and live screen redraws without restarting', async () => {
+  const ui = browser('/screen/checkin');
+  const audio = mockAudio(ui);
+  ui.run(`state.config.checkinMusicUrl = '/uploads/checkin.mp3';`);
+  ui.context.renderCheckinScreen();
+  assert.equal(audio.src, '/uploads/checkin.mp3');
+  assert.equal(audio.loop, true);
+  audio.currentTime = 42;
+  ui.context.location = { pathname: '/screen/checkin' };
+  ui.context.api = async (url, options) => options.body;
+  await ui.context.saveQrLayout({ qrSize: 200, qrPosition: { x: 20, y: 40 } });
+  ui.context.renderCheckinScreen();
+  assert.equal(ui.run('screenMusic.audio'), audio);
+  assert.equal(audio.plays, 1);
+  assert.equal(audio.currentTime, 42);
+  assert.equal(audio.paused, false);
+});
+
+test('lottery music switches background to drawing to result and resumes on return', async () => {
+  const ui = browser();
+  const audio = mockAudio(ui);
+  let close;
+  const create = ui.context.document.createElement;
+  ui.context.document.createElement = (tag) => tag === 'div' ? {
+    innerHTML: '', querySelectorAll: () => [{ addEventListener: (event, handler) => { close = handler; } }], remove() {}
+  } : create(tag);
+  ui.run(`state.config = { checkinMusicUrl:'/qd.mp3', lotteryMusicUrl:'/cj.mp3', drawMusicUrl:'/cjing.mp3', resultMusicUrl:'/cjend.mp3' };`);
+  ui.context.renderScreen();
+  assert.equal(audio.src, '/cj.mp3');
+  ui.context.startDraw();
+  assert.equal(audio.src, '/cjing.mp3');
+  assert.equal(audio.loop, true);
+  ui.context.api = async () => ({ prize: { id:'first', name:'一等奖' }, winners: [{ id:'new', prizeId:'first', name:'来宾' }] });
+  await ui.context.stopDraw();
+  assert.equal(audio.src, '/cjend.mp3');
+  assert.equal(audio.loop, false);
+  audio.ended = true;
+  audio.paused = true;
+  await ui.context.syncScreenMusic();
+  assert.equal(audio.src, '/cjend.mp3');
+  close();
+  assert.equal(audio.src, '/cj.mp3');
+  assert.equal(audio.loop, true);
+});
+
+test('legacy music remains a background fallback and manual pause survives redraws', async () => {
+  const ui = browser('/screen/checkin');
+  const audio = mockAudio(ui);
+  ui.run(`state.config.musicUrl = '/legacy.mp3';`);
+  ui.context.renderCheckinScreen();
+  assert.equal(audio.src, '/legacy.mp3');
+  ui.run(`screenMusic.enabled = false;`);
+  ui.context.renderCheckinScreen();
+  assert.equal(audio.paused, true);
+  assert.equal(audio.plays, 1);
+  ui.run(`state.config.checkinMusicUrl = '';`);
+  await ui.context.syncScreenMusic();
+  assert.equal(audio.paused, true);
+  assert.equal(ui.context.hasScreenMusic('checkin'), false);
 });
