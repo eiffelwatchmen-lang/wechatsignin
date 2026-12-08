@@ -27,7 +27,8 @@
       "x": 1120,
       "y": 28
     },
-    "qrSize": 106
+    "qrSize": 106,
+    "qrVisible": true
   },
   "attendees": [],
   "prizes": [

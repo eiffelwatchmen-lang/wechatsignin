@@ -14,9 +14,11 @@ let spatialRotationFrame = 0;
 let activeAdminTab = 'checkins';
 let selectedLoginRole = 'admin';
 const pendingFixedPrizes = new Set();
+const pendingExcludedAttendees = new Set();
 let pendingCheckinStatus = false;
 let qrInteraction = null;
 let qrSaving = false;
+let pendingQrRefresh = false;
 const screenMusic = { audio: null, enabled: true, phase: 'background', url: '', track: '' };
 const checkinUiState = {
   initialized: false,
@@ -77,16 +79,33 @@ function connectSocket() {
     const previous = state;
     state = { accessRole: previous.accessRole, hasSettingsAccess: previous.hasSettingsAccess, ...nextState };
     const path = window.location.pathname;
+    if (['/screen', '/screen/lottery'].includes(path) && previous.accessRole === state.accessRole
+        && JSON.stringify(previous.config) === JSON.stringify(state.config)
+        && JSON.stringify(previous.attendees) === JSON.stringify(state.attendees)
+        && JSON.stringify(previous.prizes) === JSON.stringify(state.prizes)
+        && JSON.stringify(previous.winners) === JSON.stringify(state.winners)) return;
     if (path === '/screen/checkin' && (qrInteraction || qrSaving)) return;
     if (path === '/screen/checkin' && syncCheckinQrLayout(previous)) return;
     if (path === '/admin' && activeAdminTab === 'prizes' && syncPrizeEditors(previous)) return;
     if (path === '/admin' && activeAdminTab === 'settings' && document.querySelector('#adminPanel')
         && previous.accessRole === state.accessRole && previous.hasSettingsAccess === state.hasSettingsAccess) {
       updateAdminStats();
+      syncCheckinQrViews();
       return;
     }
     const known = new Set(previous.attendees.map((attendee) => attendee.id));
     const arrivals = new Set(state.attendees.filter((attendee) => !known.has(attendee.id)).map((attendee) => attendee.id));
+    if (drawState.rolling && !drawState.stopping) {
+      const eligible = new Set(availableCandidates().map((attendee) => attendee.id));
+      const candidates = drawState.candidates.filter((attendee) => eligible.has(attendee.id));
+      if (candidates.length !== drawState.candidates.length) {
+        drawState.candidates = candidates;
+        disposeDrawScene();
+        paintAvatarStage(candidates);
+        startDrawScene(drawState.activeAnimation);
+        updateDrawFocusRail(candidates[0]);
+      }
+    }
     if (!drawState.rolling) render({ arrivals });
   });
   socket.on('checkin:new', showFlyCard);
@@ -250,6 +269,16 @@ function isWechatCheckin() {
 }
 
 function renderCheckin() {
+  if (state.checkinEntry?.allowed === false || new URLSearchParams(window.location.search).get('entry') === 'expired') {
+    app.innerHTML = `<main class="checkin-page local-checkin-page">
+      <section class="checkin-card local-checkin-card success-state">
+        <div class="brand-mark">签</div>
+        <h1 class="mobile-title">签到二维码已更新</h1>
+        <p class="mobile-copy">请重新扫描现场二维码</p>
+      </section>
+    </main>`;
+    return;
+  }
   if (state.config.checkinEnabled === false) {
     app.innerHTML = `<main class="checkin-page local-checkin-page">
       <section class="checkin-card local-checkin-card success-state">
@@ -489,6 +518,10 @@ async function submitLocalCheckin(event) {
     clearCheckinPreview();
     renderCheckin();
   } catch (err) {
+    if (err.code === 'CHECKIN_ENTRY_EXPIRED') {
+      state.checkinEntry = { allowed: false };
+      renderCheckin();
+    }
     if (err.code === 'COMPANY_OPTIONS_CHANGED') {
       try {
         await refreshState();
@@ -584,13 +617,13 @@ function renderCheckinScreen(arrivals = new Set()) {
   const qrX = clampScreenPosition(config.qrPosition?.x, Math.max(window.innerWidth - qrSize - 16, 36), qrSize + 10, 'x');
   const qrY = clampScreenPosition(config.qrPosition?.y, 28, qrSize + 46, 'y');
   app.innerHTML = `
-    <main class="screen-page checkin-display-page" style="--checkin-qr-clearance:${Math.max(90, qrY + qrSize + 46)}px;">
+    <main class="screen-page checkin-display-page" style="--checkin-qr-clearance:${config.qrVisible === false ? 0 : Math.max(90, qrY + qrSize + 46)}px;">
       ${renderScreenBrand()}
-      <div class="qr-card" tabindex="0" aria-label="移动签到二维码" title="移动签到二维码" style="right:auto; left:${qrX}px; top:${qrY}px; --qr-size:${qrSize}px;">
-        <img draggable="false" src="/api/qrcode.svg?target=${encodeURIComponent(state.checkinUrl || `${location.origin}/checkin`)}" alt="签到二维码" />
+      ${config.qrVisible === false ? '' : `<div class="qr-card" tabindex="0" aria-label="移动签到二维码" title="移动签到二维码" style="right:auto; left:${qrX}px; top:${qrY}px; --qr-size:${qrSize}px;">
+        <img draggable="false" data-checkin-qr src="/api/qrcode.svg?target=${encodeURIComponent(state.checkinUrl || `${location.origin}/checkin`)}" alt="签到二维码" />
         <strong>${config.checkinEnabled === false ? '签到已暂停' : '微信扫码签到'}</strong>
         <button type="button" class="qr-resize-handle" aria-label="调整二维码大小" title="调整二维码大小">${screenIcon('move-diagonal-2')}</button>
-      </div>
+      </div>`}
       <div class="screen-content checkin-display-content">
         <header class="screen-title checkin-display-title">
           <span class="screen-section-label">现场签到</span>
@@ -733,14 +766,48 @@ function applyQrLayout(card, layout) {
 
 function syncCheckinQrLayout(previous) {
   const card = document.querySelector('.qr-card');
-  if (!card || !document.querySelector('.checkin-display-page')) return false;
+  if (!document.querySelector('.checkin-display-page')) return false;
   const { qrPosition: previousPosition, qrSize: previousSize, ...previousConfig } = previous.config;
   const { qrPosition: currentPosition, qrSize: currentSize, ...currentConfig } = state.config;
-  if (previous.accessRole !== state.accessRole || previous.checkinUrl !== state.checkinUrl
+  if (previous.accessRole !== state.accessRole
       || JSON.stringify(previousConfig) !== JSON.stringify(currentConfig)
       || JSON.stringify(previous.attendees) !== JSON.stringify(state.attendees)) return false;
-  applyQrLayout(card, qrLayout(currentSize, currentPosition?.x, currentPosition?.y));
+  if (card && (previousSize !== currentSize || JSON.stringify(previousPosition) !== JSON.stringify(currentPosition))) {
+    applyQrLayout(card, qrLayout(currentSize, currentPosition?.x, currentPosition?.y));
+  }
+  if (previous.checkinUrl !== state.checkinUrl) syncCheckinQrViews();
   return true;
+}
+
+function syncCheckinQrViews() {
+  const url = state.checkinUrl || '';
+  const source = `/api/qrcode.svg?target=${encodeURIComponent(url)}`;
+  document.querySelectorAll('[data-checkin-qr]').forEach((image) => {
+    if (image.getAttribute('src') !== source) image.src = source;
+  });
+  document.querySelectorAll('[data-checkin-link]').forEach((input) => { input.value = url; });
+  document.querySelectorAll('[data-checkin-link-text]').forEach((node) => { node.textContent = url; });
+}
+
+async function refreshCheckinQr() {
+  if (pendingQrRefresh || !confirm('刷新后旧二维码无法新进入签到，已进入的用户可在 10 分钟内完成签到。确认刷新？')) return;
+  pendingQrRefresh = true;
+  const button = document.querySelector('#refreshCheckinQrButton');
+  if (button) button.disabled = true;
+  try {
+    const saved = await api('/api/checkin/qr/refresh', { method: 'POST' });
+    if (saved.checkinQrVersion >= (state.checkinQrVersion || 0)) {
+      state.checkinUrl = saved.checkinUrl;
+      state.checkinQrVersion = saved.checkinQrVersion;
+    }
+    syncCheckinQrViews();
+    toast('二维码已刷新，旧码已失效');
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    pendingQrRefresh = false;
+    if (button) button.disabled = false;
+  }
 }
 
 async function saveQrLayout(layout, previousState = { ...state }) {
@@ -1427,9 +1494,10 @@ async function stopDraw() {
 }
 
 function availableCandidates() {
-  if (state.config.allowRepeatWinners) return state.attendees;
+  const attendees = state.attendees.filter((attendee) => attendee.lotteryExcluded !== true);
+  if (state.config.allowRepeatWinners) return attendees;
   const winnerIds = new Set(state.winners.map((item) => item.attendeeId));
-  return state.attendees.filter((attendee) => !winnerIds.has(attendee.id));
+  return attendees.filter((attendee) => !winnerIds.has(attendee.id));
 }
 
 async function startDrawScene(animation) {
@@ -1580,8 +1648,13 @@ function updateDrawFocusRail(centerAttendee) {
   const middle = Math.floor(count / 2);
   const items = [...sideItems.slice(0, middle), centerAttendee, ...sideItems.slice(middle)];
   const columns = Math.min(count, window.innerWidth <= 720 ? 4 : 8);
+  const single = count === 1;
+  const shortScreen = window.innerHeight < 600;
   rail.style.setProperty('--focus-columns', String(columns));
-  rail.style.setProperty('--focus-width', `${Math.max(160, columns * 106 + 40)}px`);
+  rail.style.setProperty('--focus-width', `${single ? shortScreen ? 320 : 420 : columns * 160 + 64}px`);
+  rail.style.setProperty('--focus-avatar-size', `${single ? shortScreen ? 112 : 168 : count <= 4 ? 112 : 96}px`);
+  rail.style.setProperty('--focus-name-size', `${single ? shortScreen ? 24 : 32 : 20}px`);
+  rail.style.setProperty('--focus-padding', `${single && !shortScreen ? 36 : 24}px`);
   rail.innerHTML = `
     <div class="focus-rail-inner">
       ${items.map((item) => `
@@ -1732,7 +1805,7 @@ function renderAdmin(arrivals = new Set()) {
         <header class="admin-header">
           <div>
             <h2>${escapeHtml(state.config.eventTitle || '微信签到抽奖活动')}</h2>
-            <p class="muted">${escapeHtml(state.checkinUrl || '')}</p>
+            <p class="muted" data-checkin-link-text>${escapeHtml(state.checkinUrl || '')}</p>
           </div>
           <div class="stat-row">
             <div class="stat"><span>已签到</span><strong id="adminCheckinCount">${checkinCount}</strong></div>
@@ -1770,9 +1843,10 @@ function renderAdminPanel(arrivals) {
 function renderCheckinPanel(arrivals = new Set()) {
   const enabled = state.config.checkinEnabled !== false;
   const wechatMissing = isWechatCheckin() && !state.wechat?.ready;
-  const rows = state.attendees.slice().reverse().map((attendee, index) => `
+  const visible = state.attendees.map((attendee, index) => ({ attendee, number: index + 1 })).reverse();
+  const rows = visible.map(({ attendee, number }) => `
     <tr${arrivals.has(attendee.id) ? ' class="checkin-arrival"' : ''} data-checkin-id="${escapeHtml(attendee.id)}">
-      <td class="nowrap">${state.attendees.length - index}</td>
+      <td class="nowrap">${number}</td>
       <td><img class="table-avatar" src="${escapeHtml(attendee.avatar || makeAvatarDataUrl(attendee.name))}" alt="" /></td>
       <td>${escapeHtml(attendee.name)}</td>
       <td>${escapeHtml(attendee.nickname)}</td>
@@ -1787,34 +1861,93 @@ function renderCheckinPanel(arrivals = new Set()) {
       <div><strong>${enabled ? '签到已开启' : '签到已暂停'}</strong>${wechatMissing ? '<span class="error-text">微信授权未配置</span>' : ''}</div>
       <button type="button" id="toggleCheckinButton" ${pendingCheckinStatus ? 'disabled' : ''}>${screenIcon(enabled ? 'pause' : 'play')}${enabled ? '暂停签到' : '开始签到'}</button>
     </section>
-    <section class="panel">
+    <section class="panel checkin-panel">
       <div class="panel-title">
         <h2>签到人员</h2>
         <div class="toolbar">
+          <button type="button" id="manualCheckinButton">${screenIcon('user-plus')}手动添加签到</button>
           <button id="seedDemoButton" class="secondary">生成演示签到</button>
           <a class="button-link secondary" href="/api/export/checkins.xlsx">导出签到 Excel</a>
           <button id="resetAttendeesButton" class="danger">清空签到</button>
         </div>
       </div>
       <div class="table-scroll">
-        <table>
+        <table class="checkin-table">
           <thead>
             <tr>
               <th style="width:64px;">序号</th>
               <th style="width:58px;">头像</th>
-              <th>姓名</th>
-              <th>昵称</th>
-              <th>单位</th>
-              <th>手机号</th>
-              <th>签到时间</th>
+              <th style="width:120px;">姓名</th>
+              <th style="width:140px;">昵称</th>
+              <th style="width:120px;">单位</th>
+              <th style="width:140px;">手机号</th>
+              <th style="width:180px;">签到时间</th>
               <th style="width:92px;">操作</th>
             </tr>
           </thead>
-          <tbody>${rows || '<tr><td colspan="8" class="muted">暂无签到数据</td></tr>'}</tbody>
+          <tbody>${rows || '<tr><td colspan="8" class="muted">暂无签到人员</td></tr>'}</tbody>
         </table>
       </div>
     </section>
   `;
+}
+
+function showManualCheckinModal() {
+  if (document.querySelector('#manualCheckinForm')) return;
+  const mask = document.createElement('div');
+  mask.className = 'modal-mask';
+  const companies = state.config.companies || [];
+  mask.innerHTML = `<section class="modal manual-checkin-modal" role="dialog" aria-modal="true" aria-labelledby="manualCheckinTitle">
+    <div class="panel-title"><h2 id="manualCheckinTitle">手动添加签到</h2>
+      <button type="button" class="secondary icon-button" data-close-manual aria-label="关闭" title="关闭">${screenIcon('x')}</button></div>
+    <form id="manualCheckinForm" class="form-grid">
+      <label for="manualName">姓名<input id="manualName" name="name" maxlength="40" autocomplete="name" required /></label>
+      <label for="manualPhone">手机号<input id="manualPhone" name="phone" type="tel" maxlength="32" autocomplete="tel" required /></label>
+      ${companies.length ? `<label for="manualCompany">所属单位<select id="manualCompany" name="company"><option value="">请选择所属单位</option>${companies.map((company) => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join('')}</select></label>` : ''}
+      <div id="manualCheckinError" class="error-text" role="alert"></div>
+      <div class="toolbar"><button type="submit">${screenIcon('check')}确认添加</button><button type="button" class="secondary" data-close-manual>取消</button></div>
+    </form></section>`;
+  document.body.appendChild(mask);
+  let submitting = false;
+  const close = () => {
+    if (submitting) return;
+    mask.remove();
+    document.querySelector('#manualCheckinButton')?.focus({ preventScroll: true });
+  };
+  mask.querySelectorAll('[data-close-manual]').forEach((button) => button.addEventListener('click', close));
+  mask.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') close();
+    if (event.key !== 'Tab') return;
+    const controls = Array.from(mask.querySelectorAll('button, input, select')).filter((control) => !control.disabled);
+    const first = controls[0];
+    const last = controls.at(-1);
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
+  mask.querySelector('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    const error = mask.querySelector('#manualCheckinError');
+    submitting = button.disabled = true;
+    error.textContent = '';
+    try {
+      const { attendee } = await api('/api/attendees', { method: 'POST', body: { name: data.get('name'), phone: data.get('phone'), company: data.get('company') || '' } });
+      if (!state.attendees.some((item) => item.id === attendee.id)) state.attendees.push(attendee);
+      if (window.location.pathname === '/admin') renderAdmin(new Set([attendee.id]));
+      mask.remove();
+      document.querySelector('#manualCheckinButton')?.focus({ preventScroll: true });
+      toast('已添加签到');
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      submitting = button.disabled = false;
+    }
+  });
+  mask.querySelector('#manualName').focus();
+  window.lucide?.createIcons();
 }
 
 function renderPrizePanel() {
@@ -1840,9 +1973,14 @@ function renderPrizePanel() {
             </label>
             <label>奖品图片<input class="prize-image" type="file" accept="image/*" /></label>
           </div>
-          <fieldset class="fixed-winner-editor" data-fixed-editor="${escapeHtml(prize.id)}">
-            ${renderFixedWinnerEditor(prize)}
-          </fieldset>
+          <div class="prize-people-editors">
+            <fieldset class="fixed-winner-editor" data-fixed-editor="${escapeHtml(prize.id)}">
+              ${renderFixedWinnerEditor(prize)}
+            </fieldset>
+            <fieldset class="fixed-winner-editor blacklist-editor" data-blacklist-editor="${escapeHtml(prize.id)}" aria-label="全奖项黑名单">
+              ${renderBlacklistEditor()}
+            </fieldset>
+          </div>
           <p class="muted">已抽出 ${winners} / ${Number(prize.quantity || 0)}</p>
           <div class="toolbar">
             <button data-save-prize="${escapeHtml(prize.id)}">保存奖项</button>
@@ -1884,9 +2022,9 @@ function renderPrizePanel() {
 
 function renderFixedWinnerEditor(prize, selected = '') {
   const attendeeById = new Map(state.attendees.map((attendee) => [attendee.id, attendee]));
-  const fixed = (prize.fixedWinnerIds || []).map((id) => attendeeById.get(id)).filter(Boolean);
+  const fixed = (prize.fixedWinnerIds || []).map((id) => attendeeById.get(id)).filter((attendee) => attendee && attendee.lotteryExcluded !== true);
   const fixedIds = new Set(fixed.map((attendee) => attendee.id));
-  const candidates = state.attendees.filter((attendee) => !fixedIds.has(attendee.id));
+  const candidates = state.attendees.filter((attendee) => attendee.lotteryExcluded !== true && !fixedIds.has(attendee.id));
   const busy = pendingFixedPrizes.has(prize.id);
   const chosen = candidates.some((attendee) => attendee.id === selected) ? selected : '';
   return `
@@ -1910,18 +2048,51 @@ function renderFixedWinnerEditor(prize, selected = '') {
   `;
 }
 
+function renderBlacklistEditor(selected = '') {
+  const excluded = state.attendees.filter((attendee) => attendee.lotteryExcluded === true);
+  const candidates = state.attendees.filter((attendee) => attendee.lotteryExcluded !== true);
+  const busy = pendingExcludedAttendees.size > 0;
+  const chosen = candidates.some((attendee) => attendee.id === selected) ? selected : '';
+  return `
+    <legend>黑名单（${excluded.length}）</legend>
+    <form class="blacklist-add">
+      <select name="attendeeId" aria-label="待加入黑名单的签到人员" required ${!candidates.length || busy ? 'disabled' : ''}>
+        <option value="" disabled ${chosen ? '' : 'selected'}>${candidates.length ? '选择签到人员' : '暂无可添加人员'}</option>
+        ${candidates.map((attendee) => {
+          const detail = attendee.company || attendee.phone || formatTime(attendee.checkedInAt);
+          const label = detail ? `${attendee.name} · ${detail}` : attendee.name;
+          return `<option value="${escapeHtml(attendee.id)}" ${chosen === attendee.id ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        }).join('')}
+      </select>
+      <button type="submit" class="secondary" ${!chosen || busy ? 'disabled' : ''}>${screenIcon('plus')}加入黑名单</button>
+    </form>
+    ${excluded.length ? `<ul class="fixed-winner-list" aria-label="黑名单人员">${excluded.map((attendee) => `
+      <li><span>${escapeHtml(attendee.name)}</span>
+        <button type="button" class="secondary" data-remove-exclusion="${escapeHtml(attendee.id)}"
+          aria-label="将 ${escapeHtml(attendee.name)} 移出黑名单" ${busy ? 'disabled' : ''}>${screenIcon('x')}移除</button>
+      </li>`).join('')}</ul>` : '<p class="muted fixed-winner-empty">暂无黑名单人员</p>'}
+  `;
+}
+
 function syncPrizeEditors(previous) {
   const form = document.querySelector('#newPrizeForm');
   if (!form || JSON.stringify(previous.prizes.map(withoutFixedWinners)) !== JSON.stringify(state.prizes.map(withoutFixedWinners))
       || previous.winners.map((winner) => winner.id).join() !== state.winners.map((winner) => winner.id).join()) return false;
-  const count = document.querySelector('#adminCheckinCount');
-  if (count) count.textContent = state.attendees.length;
+  refreshPrizePeopleEditors();
+  return true;
+}
+
+function refreshPrizePeopleEditors() {
+  updateAdminStats();
   document.querySelectorAll('[data-fixed-editor]').forEach((editor) => {
     const selected = editor.querySelector('select').value;
     refreshFixedWinnerEditor(editor, selected);
   });
+  document.querySelectorAll('[data-blacklist-editor]').forEach((editor) => {
+    const selected = editor.querySelector('select').value;
+    editor.innerHTML = renderBlacklistEditor(selected);
+  });
   window.lucide?.createIcons();
-  return true;
 }
 
 function withoutFixedWinners({ fixedWinnerIds, ...prize }) {
@@ -1952,6 +2123,24 @@ async function changeFixedWinner(editor, attendeeId, add) {
     const currentEditor = document.querySelector(`[data-fixed-editor="${CSS.escape(id)}"]`);
     if (currentEditor) refreshFixedWinnerEditor(currentEditor, currentEditor.querySelector('select').value);
     window.lucide?.createIcons();
+  }
+}
+
+async function changeLotteryExclusion(id, excluded) {
+  const attendee = state.attendees.find((item) => item.id === id);
+  if (!attendee || pendingExcludedAttendees.size) return;
+  if (excluded && !confirm(`将 ${attendee.name} 加入黑名单？该人员将不能中奖，已有内定资格也会取消。`)) return;
+  pendingExcludedAttendees.add(id);
+  refreshPrizePeopleEditors();
+  try {
+    await api(`/api/attendees/${encodeURIComponent(id)}/lottery-exclusion`, { method: 'PUT', body: { lotteryExcluded: excluded } });
+    await refreshState();
+    toast(excluded ? '已加入黑名单' : '已移出黑名单');
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    pendingExcludedAttendees.delete(id);
+    if (window.location.pathname === '/admin' && activeAdminTab === 'prizes') refreshPrizePeopleEditors();
   }
 }
 
@@ -2010,6 +2199,11 @@ function renderSettingsPanel() {
             <label>Logo 左边距（px）<input name="logoX" type="number" min="0" max="3000" value="${Number(config.logoPosition?.x ?? 32)}" required /></label>
             <label>Logo 上边距（px）<input name="logoY" type="number" min="0" max="3000" value="${Number(config.logoPosition?.y ?? 24)}" required /></label>
           </div>
+        </fieldset>
+        <fieldset class="settings-layout">
+          <legend>二维码设置</legend>
+          <label class="settings-toggle"><input type="checkbox" name="hideQr" ${config.qrVisible === false ? 'checked' : ''} />隐藏签到二维码</label>
+          <div class="toolbar qr-refresh-actions"><button id="refreshCheckinQrButton" type="button" class="secondary" ${pendingQrRefresh ? 'disabled' : ''}>${screenIcon('refresh-cw')}刷新二维码</button></div>
           <div class="grid-3">
             <label>二维码左边距（px）<input name="qrX" type="number" min="0" max="3000" value="${Number(config.qrPosition?.x ?? 1120)}" required /></label>
             <label>二维码上边距（px）<input name="qrY" type="number" min="0" max="3000" value="${Number(config.qrPosition?.y ?? 28)}" required /></label>
@@ -2034,8 +2228,8 @@ function renderSettingsPanel() {
     <section class="panel">
       <div class="panel-title"><h2>签到二维码</h2></div>
       <div class="grid-2">
-        <div><img src="/api/qrcode.svg?target=${encodeURIComponent(state.checkinUrl || `${location.origin}/checkin`)}" alt="签到二维码" style="width:220px;height:220px;background:#fff;padding:10px;border-radius:8px;" /></div>
-        <label>签到链接<input readonly value="${escapeHtml(state.checkinUrl || '')}" /></label>
+        <div><img data-checkin-qr src="/api/qrcode.svg?target=${encodeURIComponent(state.checkinUrl || `${location.origin}/checkin`)}" alt="签到二维码" style="width:220px;height:220px;background:#fff;padding:10px;border-radius:8px;" /></div>
+        <label>签到链接<input data-checkin-link readonly value="${escapeHtml(state.checkinUrl || '')}" /></label>
       </div>
     </section>
   `;
@@ -2084,6 +2278,8 @@ function renderExportPanel() {
 }
 
 function bindAdminEvents() {
+  document.querySelector('#refreshCheckinQrButton')?.addEventListener('click', refreshCheckinQr);
+  document.querySelector('#manualCheckinButton')?.addEventListener('click', showManualCheckinModal);
   document.querySelector('#settingsForm')?.addEventListener('submit', saveSettings);
   document.querySelector('#toggleCheckinButton')?.addEventListener('click', async () => {
     if (pendingCheckinStatus) return;
@@ -2101,16 +2297,23 @@ function bindAdminEvents() {
   });
   const panel = document.querySelector('#adminPanel');
   panel?.addEventListener('change', (event) => {
-    const form = event.target.closest('.fixed-winner-add');
-    if (form) form.querySelector('button').disabled = !event.target.value;
+    const form = event.target.closest('.fixed-winner-add, .blacklist-add');
+    if (form) form.querySelector('button').disabled = !event.target.value || (form.matches('.blacklist-add') && pendingExcludedAttendees.size > 0);
   });
   panel?.addEventListener('submit', (event) => {
+    if (event.target.matches('.blacklist-add')) {
+      event.preventDefault();
+      changeLotteryExclusion(event.target.querySelector('select').value, true);
+      return;
+    }
     if (!event.target.matches('.fixed-winner-add')) return;
     event.preventDefault();
     const editor = event.target.closest('[data-fixed-editor]');
     changeFixedWinner(editor, event.target.querySelector('select').value, true);
   });
   panel?.addEventListener('click', (event) => {
+    const excluded = event.target.closest('[data-remove-exclusion]');
+    if (excluded) changeLotteryExclusion(excluded.dataset.removeExclusion, false);
     const button = event.target.closest('[data-remove-fixed]');
     if (button) changeFixedWinner(button.closest('[data-fixed-editor]'), button.dataset.removeFixed, false);
   });
@@ -2229,6 +2432,7 @@ async function saveSettings(event) {
       logoPosition: { x: Number(form.get('logoX')), y: Number(form.get('logoY')) },
       qrPosition: { x: Number(form.get('qrX')), y: Number(form.get('qrY')) },
       qrSize: Number(form.get('qrSize')),
+      qrVisible: form.get('hideQr') !== 'on',
       companies: String(form.get('companies') || '').split('\n').map((item) => item.trim()).filter(Boolean),
       allowRepeatWinners: form.get('allowRepeatWinners') === 'on'
     };

@@ -45,6 +45,26 @@ test('local mode shows required contact fields and an optional avatar even insid
   assert.doesNotMatch(ui.app.innerHTML, /微信授权未配置|打开微信授权/);
 });
 
+test('expired entries show a rescan message instead of login or a check-in form', () => {
+  const ui = browser();
+  ui.run('state.checkinEntry = {allowed:false};');
+  ui.context.renderCheckin();
+  assert.match(ui.app.innerHTML, /签到二维码已更新|请重新扫描现场二维码/);
+  assert.doesNotMatch(ui.app.innerHTML, /localCheckinForm|loginForm/);
+  ui.run(`state.checkinEntry.allowed = true; window.location.search = '?entry=expired';`);
+  ui.context.renderCheckin();
+  assert.doesNotMatch(ui.app.innerHTML, /localCheckinForm/);
+});
+
+test('an entry expiring during form submission switches to the rescan message', async () => {
+  const ui = browser();
+  ui.run(`checkinUiState.name = '来宾'; checkinUiState.phone = '13800138000'; clearCheckinPreview = () => {};`);
+  ui.context.api = async () => { const error = new Error('请重新扫描'); error.code = 'CHECKIN_ENTRY_EXPIRED'; throw error; };
+  await ui.context.submitLocalCheckin({ preventDefault() {} });
+  assert.match(ui.app.innerHTML, /签到二维码已更新/);
+  assert.doesNotMatch(ui.app.innerHTML, /localCheckinForm|loginForm/);
+});
+
 test('settings expose a labeled local and WeChat mode selector', () => {
   const ui = browser();
   const html = ui.context.renderSettingsPanel();

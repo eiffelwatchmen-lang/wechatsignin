@@ -12,6 +12,7 @@ import { Server } from 'socket.io';
 import writeExcelFile from 'write-excel-file/node';
 import { createPublicAccess, createStaffSessions, readToken } from './public-access.js';
 import { createWechatCheckin } from './wechat-checkin.js';
+import { createCheckinEntry } from './checkin-entry.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +32,7 @@ const PORT = Number(process.env.PORT || 3000);
 const settingsAccess = createStaffSessions({ secure: process.env.PUBLIC_DEPLOYMENT === '1', name: 'settings' });
 const publicAccess = createPublicAccess(process.env, settingsAccess);
 const staffAccess = publicAccess || createStaffSessions({ secure: false });
+const checkinEntry = createCheckinEntry({ secure: Boolean(publicAccess) });
 const lanSettingsPassword = process.env.SETTINGS_PASSWORD || 'settings123';
 let wechatOrigin = publicAccess?.origin;
 if (!wechatOrigin && process.env.PUBLIC_URL) {
@@ -44,7 +46,6 @@ if (!wechatOrigin && process.env.PUBLIC_URL) {
 const wechatCheckin = wechatOrigin && createWechatCheckin({ origin: wechatOrigin, env: process.env, fetchJson: fetchWechatJson });
 const HOST = publicAccess ? '127.0.0.1' : '0.0.0.0';
 const qrOptions = { type: 'svg', width: 420, margin: 1, errorCorrectionLevel: 'M' };
-const publicCheckinQr = publicAccess ? await QRCode.toString(`${publicAccess.origin}/checkin`, qrOptions) : null;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -204,8 +205,13 @@ function safeNumber(value, fallback, min, max) {
 }
 
 function publicConfig(config) {
-  const { adminPassword, screenPassword, ...rest } = config;
+  const { adminPassword, screenPassword, checkinEntryToken, checkinQrVersion, ...rest } = config;
   return rest;
+}
+
+function checkinUrl(req, config) {
+  const url = `${baseUrl(req)}/checkin`;
+  return config.checkinEntryToken ? `${url}?code=${config.checkinEntryToken}` : url;
 }
 
 function publicState(req, store = loadStore(), includeSelf = true) {
@@ -222,7 +228,7 @@ function publicState(req, store = loadStore(), includeSelf = true) {
     } }),
     accessRole: role || null,
     config: role || settingsAccess.session(req) ? config : { eventTitle: config.eventTitle, subtitle: config.subtitle, checkinMode, checkinEnabled: config.checkinEnabled, companies: config.companies },
-    attendees: role === 'admin' ? store.attendees : role === 'screen' ? store.attendees.map(screenAttendee) : [],
+    attendees: role === 'admin' ? store.attendees : role === 'screen' ? store.attendees.map((attendee) => ({ ...screenAttendee(attendee), lotteryExcluded: attendee.lotteryExcluded === true })) : [],
     prizes: role === 'admin' ? store.prizes : role === 'screen' ? store.prizes.map(screenPrize) : [],
     winners: role === 'admin' ? store.winners : role === 'screen' ? store.winners.map(screenWinner) : [],
     selfAttendee: self ? ownAttendee(self) : null,
@@ -230,7 +236,9 @@ function publicState(req, store = loadStore(), includeSelf = true) {
       ready: Boolean(wechatCheckin?.ready),
       profile: profile ? { nickname: profile.nickname, avatar: profile.avatar } : null
     },
-    checkinUrl: `${baseUrl(req)}/checkin`
+    checkinEntry: { allowed: !store.config.checkinEntryToken || Boolean(checkinEntry.session(req)) },
+    checkinUrl: !store.config.checkinEntryToken || role || settingsAccess.session(req) ? checkinUrl(req, store.config) : '',
+    checkinQrVersion: role || settingsAccess.session(req) ? store.config.checkinQrVersion || 0 : undefined
   };
 }
 
@@ -430,12 +438,32 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/qrcode.svg', async (req, res, next) => {
   try {
-    const svg = publicCheckinQr ?? await QRCode.toString(cleanText(req.query.target, 500) || `${baseUrl(req)}/checkin`, qrOptions);
+    res.set('Cache-Control', 'private, no-store');
+    const config = loadStore().config;
+    if (config.checkinEntryToken && !staffAccess.session(req) && !settingsAccess.session(req)) {
+      return res.status(401).json({ message: '请先登录后台或大屏' });
+    }
+    const svg = await QRCode.toString(checkinUrl(req, config), qrOptions);
     res.type('image/svg+xml').send(svg);
   } catch (error) {
     next(error);
   }
 });
+
+function requireCheckinEntry(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  if (loadStore().config.checkinEntryToken && !checkinEntry.session(req)) {
+    return res.status(403).json({ code: 'CHECKIN_ENTRY_EXPIRED', message: '签到二维码已更新，请重新扫描现场二维码' });
+  }
+  next();
+}
+
+function admitLegacyEntry(req, res) {
+  if (checkinEntry.session(req)) return true;
+  if (checkinEntry.start(req, res, '')) return true;
+  res.status(429).send('签到请求较多，请稍后重试');
+  return false;
+}
 
 function startVisitor(res) {
   const id = crypto.randomBytes(32).toString('hex');
@@ -444,16 +472,20 @@ function startVisitor(res) {
 }
 
 app.get('/wechat/oauth/start', (req, res) => {
-  if (loadStore().config.checkinEnabled === false) return res.redirect('/checkin');
+  const config = loadStore().config;
+  if (config.checkinEntryToken && !checkinEntry.session(req)) return res.redirect('/checkin?entry=expired');
+  if (config.checkinEnabled === false) return res.redirect('/checkin');
   if (!wechatCheckin?.ready || (!publicAccess && loadStore().config.checkinMode !== 'wechat')) {
     return res.redirect('/checkin?wechat=not-ready');
   }
   if (!isWechatBrowser(req)) return res.redirect('/checkin?wechat=outside');
   if (publicAccess && !publicAccess.allowWechatStart(req, res)) return;
+  if (!config.checkinEntryToken && !admitLegacyEntry(req, res)) return;
   return wechatCheckin.start(req, res);
 });
 
 app.get('/wechat/oauth/callback', (req, res) => {
+  if (loadStore().config.checkinEntryToken && !checkinEntry.session(req)) return res.redirect('/checkin?entry=expired');
   if (!wechatCheckin || (!publicAccess && loadStore().config.checkinMode !== 'wechat')) {
     return res.redirect('/checkin?wechat=failed');
   }
@@ -463,6 +495,16 @@ app.get('/wechat/oauth/callback', (req, res) => {
 app.get('/checkin', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   if (req.method !== 'GET') return next();
+  const config = loadStore().config;
+  if (req.query.entry === 'expired') return next();
+  if (Object.hasOwn(req.query, 'code')) {
+    if (!config.checkinEntryToken || typeof req.query.code !== 'string' || req.query.code !== config.checkinEntryToken) {
+      return res.redirect('/checkin?entry=expired');
+    }
+    if (!checkinEntry.start(req, res, config.checkinEntryToken)) return res.status(429).send('签到请求较多，请稍后重试');
+    return res.redirect('/checkin');
+  }
+  if (config.checkinEntryToken && !checkinEntry.session(req)) return res.redirect('/checkin?entry=expired');
   if (publicAccess || loadStore().config.checkinMode === 'wechat') {
     if (loadStore().config.checkinEnabled !== false && wechatCheckin?.ready && !req.query.wechat && isWechatBrowser(req) && !wechatCheckin.profile(req)) {
       return res.redirect('/wechat/oauth/start');
@@ -470,6 +512,7 @@ app.get('/checkin', (req, res, next) => {
   } else if (!readToken(req, visitorCookie)) {
     startVisitor(res);
   }
+  if (!config.checkinEntryToken && !admitLegacyEntry(req, res)) return;
   next();
 });
 
@@ -496,6 +539,17 @@ function requireSettingsSession(req, res, next) {
   }
   if (allowLanOrigin(req, res)) next();
 }
+
+app.post('/api/checkin/qr/refresh', requireSettingsSession, (req, res) => {
+  const store = loadStore();
+  const previous = store.config.checkinEntryToken || '';
+  store.config.checkinEntryToken = crypto.randomBytes(32).toString('hex');
+  store.config.checkinQrVersion = (Number.isSafeInteger(store.config.checkinQrVersion) ? store.config.checkinQrVersion : 0) + 1;
+  saveStore(store);
+  checkinEntry.rotate(previous);
+  emitState('checkin:qr-refreshed', {});
+  res.set('Cache-Control', 'no-store').json({ checkinUrl: checkinUrl(req, store.config), checkinQrVersion: store.config.checkinQrVersion });
+});
 
 app.put('/api/checkin/status', requireAdminSession, (req, res) => {
   if (typeof req.body?.checkinEnabled !== 'boolean') return res.status(400).json({ message: '请选择签到状态' });
@@ -541,6 +595,10 @@ app.put('/api/config', requireSettingsSession, (req, res) => {
   if ('logoPosition' in body) next.logoPosition = safePosition(body.logoPosition, next.logoPosition);
   if ('qrPosition' in body) next.qrPosition = safePosition(body.qrPosition, next.qrPosition);
   if ('qrSize' in body) next.qrSize = safeNumber(body.qrSize, next.qrSize || 106, 88, 480);
+  if ('qrVisible' in body) {
+    if (typeof body.qrVisible !== 'boolean') return res.status(400).json({ message: '请选择二维码显示状态' });
+    next.qrVisible = body.qrVisible;
+  }
   if (!publicAccess) {
     const adminPassword = cleanText(body.adminPassword, 80);
     const screenPassword = cleanText(body.screenPassword, 80);
@@ -585,7 +643,7 @@ app.post('/api/upload/:kind', (req, res, next) => {
   });
 });
 
-app.post('/api/checkin/avatar', (req, res, next) => {
+app.post('/api/checkin/avatar', requireCheckinEntry, (req, res, next) => {
   avatarUpload.single('file')(req, res, (error) => {
     if (error) {
       res.status(400).json({ message: error.code === 'LIMIT_FILE_SIZE' ? '头像不能超过 2 MB' : '头像上传失败，请重新选择图片' });
@@ -606,7 +664,7 @@ app.post('/api/checkin/avatar', (req, res, next) => {
   });
 });
 
-app.post('/api/checkin', (req, res) => {
+app.post('/api/checkin', requireCheckinEntry, (req, res) => {
   res.set('Cache-Control', 'no-store');
   const store = loadStore();
   if (store.config.checkinEnabled === false) return res.status(403).json({ message: '签到已暂停，请等待主办方开始签到' });
@@ -630,6 +688,9 @@ app.post('/api/checkin', (req, res) => {
   const visitor = profile ? '' : readToken(req, visitorCookie) || startVisitor(res);
   const openid = profile?.id || localVisitorId(visitor);
   const existing = findCheckinAttendee(store, profile, visitor);
+  if (store.attendees.some((attendee) => attendee.source === 'admin-manual' && attendee.id !== existing?.id && cleanPhone(attendee.phone) === phone)) {
+    return res.status(409).json({ message: '该手机号已由工作人员签到，无需重复签到' });
+  }
   const company = body.company === undefined ? existing?.company || '' : typeof body.company === 'string' ? cleanText(body.company, 80) : null;
   if (company === null || (company && !store.config.companies.includes(company) && company !== existing?.company)) {
     return res.status(400).json({ code: 'COMPANY_OPTIONS_CHANGED', message: '单位列表已更新，请重新选择所属单位' });
@@ -670,6 +731,43 @@ app.post('/api/checkin', (req, res) => {
 
 app.get('/api/attendees', requireAdminSession, (req, res) => {
   res.json(loadStore().attendees);
+});
+
+app.post('/api/attendees', requireAdminSession, (req, res) => {
+  const store = loadStore();
+  const body = req.body || {};
+  const name = typeof body.name === 'string' ? cleanText(body.name, 40) : '';
+  const phone = cleanPhone(body.phone);
+  const company = body.company === undefined ? '' : typeof body.company === 'string' ? cleanText(body.company, 80) : null;
+  if (!name) return res.status(400).json({ message: '请填写姓名' });
+  if (!phone) return res.status(400).json({ message: '请输入有效的手机号' });
+  if (company === null || (company && !store.config.companies.includes(company))) {
+    return res.status(400).json({ message: '请选择预设中的所属单位' });
+  }
+  if (store.attendees.some((attendee) => cleanPhone(attendee.phone) === phone)) {
+    return res.status(409).json({ message: '该手机号已签到，请勿重复添加' });
+  }
+  const id = crypto.randomUUID();
+  const attendee = { id, openid: `manual-${id}`, name, nickname: name, phone, company,
+    avatar: avatarDataUri(name), source: 'admin-manual', checkedInAt: new Date().toISOString() };
+  store.attendees.push(attendee);
+  saveStore(store);
+  emitState('checkin:new', attendee);
+  res.status(201).json({ attendee });
+});
+
+app.put('/api/attendees/:id/lottery-exclusion', requireAdminSession, (req, res) => {
+  if (typeof req.body?.lotteryExcluded !== 'boolean') return res.status(400).json({ message: '请选择黑名单状态' });
+  const store = loadStore();
+  const attendee = store.attendees.find((item) => item.id === req.params.id);
+  if (!attendee) return res.status(404).json({ message: '签到人员不存在' });
+  attendee.lotteryExcluded = req.body.lotteryExcluded;
+  if (attendee.lotteryExcluded) {
+    for (const prize of store.prizes) prize.fixedWinnerIds = prize.fixedWinnerIds.filter((id) => id !== attendee.id);
+  }
+  saveStore(store);
+  emitState('attendee:update', attendee);
+  res.json({ attendee });
 });
 
 app.delete('/api/attendees/:id', (req, res) => {
@@ -741,6 +839,9 @@ function updateFixedWinners(req, res, add) {
     if (!store.attendees.some((attendee) => attendee.id === attendeeId)) {
       return res.status(404).json({ message: '签到人员不存在' });
     }
+    if (store.attendees.some((attendee) => attendee.id === attendeeId && attendee.lotteryExcluded === true)) {
+      return res.status(409).json({ message: '该人员在黑名单中，不能添加内定' });
+    }
     if (!prize.fixedWinnerIds.includes(attendeeId)) prize.fixedWinnerIds.push(attendeeId);
   } else {
     prize.fixedWinnerIds = prize.fixedWinnerIds.filter((id) => id !== attendeeId);
@@ -779,7 +880,7 @@ app.post('/api/draw', (req, res) => {
   }
   const requested = Math.max(1, Number.parseInt(req.body.count, 10) || Number(prize.drawCount) || 1);
   const targetCount = Math.min(requested, remaining);
-  const attendees = store.attendees;
+  const attendees = store.attendees.filter((attendee) => attendee.lotteryExcluded !== true);
   const fixedIds = Array.isArray(prize.fixedWinnerIds) ? prize.fixedWinnerIds : [];
   const fixed = fixedIds
     .map((id) => attendees.find((item) => item.id === id))

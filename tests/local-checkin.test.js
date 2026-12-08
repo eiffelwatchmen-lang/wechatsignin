@@ -302,7 +302,7 @@ test('legacy WeChat mode uses the same authorization and requires both fields to
     const auth = new URL(beginning.headers.get('location'));
     const params = new URLSearchParams({ code: 'accepted', state: auth.searchParams.get('state') });
     const callback = await fetch(`${server.url}/wechat/oauth/callback?${params}`, {
-      headers: { ...headers, Cookie: beginning.headers.getSetCookie()[0].split(';')[0] }, redirect: 'manual'
+      headers: { ...headers, Cookie: beginning.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ') }, redirect: 'manual'
     });
     assert.equal(callback.headers.get('location'), '/checkin?wechat=authorized');
     const cookie = callback.headers.getSetCookie().find((value) => value.startsWith('__Host-checkin-wechat=')).split(';')[0];

@@ -123,7 +123,7 @@ export function createPublicAccess(env, settingsAccess) {
       return;
     }
     if (settingsAccess?.session(req)) {
-      if (['PUT /config', 'POST /upload/logo', 'POST /upload/music', 'POST /logout'].includes(route)) return next();
+      if (['PUT /config', 'POST /checkin/qr/refresh', 'POST /upload/logo', 'POST /upload/music', 'POST /logout'].includes(route)) return next();
       if (!role) return res.status(403).json({ message: '设置账号无权执行此操作' });
     }
     if (role === 'admin') return next();

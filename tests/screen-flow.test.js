@@ -478,9 +478,18 @@ test('the focus rail follows draw count and never duplicates a candidate', () =>
     assert.equal((rail.innerHTML.match(/class="focus-card /g) || []).length, Math.min(count, 12));
     assert.equal(properties['--focus-columns'], String(Math.min(count, 8)));
     assert.equal((rail.innerHTML.match(/<strong>来宾0<\/strong>/g) || []).length, 1);
+    if (count === 1) {
+      assert.equal(properties['--focus-width'], '420px');
+      assert.equal(properties['--focus-avatar-size'], '168px');
+      assert.equal(properties['--focus-name-size'], '32px');
+    }
   }
   ui.run(`window.innerWidth = 390; drawState.count = 8; updateDrawFocusRail(drawState.candidates[0]);`);
   assert.equal(properties['--focus-columns'], '4');
+  ui.run(`window.innerHeight = 390; drawState.count = 1; updateDrawFocusRail(drawState.candidates[0]);`);
+  assert.equal(properties['--focus-width'], '320px');
+  assert.equal(properties['--focus-avatar-size'], '112px');
+  assert.equal(properties['--focus-name-size'], '24px');
 });
 
 function mockAudio(ui) {
@@ -553,4 +562,191 @@ test('legacy music remains a background fallback and manual pause survives redra
   await ui.context.syncScreenMusic();
   assert.equal(audio.paused, true);
   assert.equal(ui.context.hasScreenMusic('checkin'), false);
+});
+
+test('QR visibility hides only the display QR and restores its saved layout', () => {
+  const ui = browser('/screen/checkin');
+  ui.run('state.config.qrPosition = {x:70,y:80}; state.config.qrSize = 200;');
+  ui.context.renderCheckinScreen();
+  assert.match(ui.app.innerHTML, /class="qr-card"/);
+  ui.run('state.config.qrVisible = false;');
+  ui.context.renderCheckinScreen();
+  assert.doesNotMatch(ui.app.innerHTML, /class="qr-card"/);
+  assert.match(ui.app.innerHTML, /--checkin-qr-clearance:0px/);
+  assert.match(ui.app.innerHTML, /签到头像墙|已签到/);
+  ui.run('state.config.qrVisible = true;');
+  ui.context.renderCheckinScreen();
+  assert.match(ui.app.innerHTML, /left:70px; top:80px; --qr-size:200px/);
+  const settings = ui.context.renderSettingsPanel();
+  assert.match(settings, /二维码设置/);
+  assert.match(settings, /name="hideQr"/);
+});
+
+test('check-in management keeps all sign-ins and manual entry without blacklist controls', () => {
+  const ui = browser('/admin');
+  ui.run(`state.accessRole = 'admin'; state.attendees[1].lotteryExcluded = true;`);
+  ui.context.renderAdmin();
+  assert.match(ui.app.innerHTML, /id="manualCheckinButton"/);
+  for (const id of ['a', 'b', 'c']) assert.match(ui.app.innerHTML, new RegExp(`data-checkin-id="${id}"`));
+  assert.match(ui.app.innerHTML, /class="nowrap">2<\/td>/);
+  assert.doesNotMatch(ui.app.innerHTML, /黑名单|抽奖资格|data-toggle-exclusion|checkinEligibility/);
+});
+
+test('lottery settings place the global blacklist beside each preset editor', () => {
+  const ui = browser('/admin');
+  ui.run(`state.accessRole = 'admin'; activeAdminTab = 'prizes'; state.attendees[1].lotteryExcluded = true;`);
+  ui.context.renderAdmin();
+  assert.equal((ui.app.innerHTML.match(/class="prize-people-editors"/g) || []).length, 3);
+  for (const id of ['first', 'second', 'third']) {
+    assert.match(ui.app.innerHTML, new RegExp(`data-fixed-editor="${id}"`));
+    assert.match(ui.app.innerHTML, new RegExp(`data-blacklist-editor="${id}"`));
+  }
+  const editor = ui.context.renderBlacklistEditor('a');
+  assert.match(editor, /黑名单（1）/);
+  assert.match(editor, /value="a" selected/);
+  assert.match(editor, /data-remove-exclusion="b"/);
+  assert.match(editor, /将 嘉宾乙 移出黑名单/);
+  assert.doesNotMatch(editor, /<option value="b"/);
+  const noSelection = ui.context.renderBlacklistEditor('b');
+  assert.match(noSelection, /value="" disabled selected/);
+  assert.match(noSelection, /type="submit" class="secondary" disabled/);
+  ui.run(`pendingExcludedAttendees.add('a');`);
+  assert.match(ui.context.renderBlacklistEditor('a'), /required disabled/);
+  assert.match(ui.context.renderBlacklistEditor('a'), /aria-label="将 嘉宾乙 移出黑名单" disabled/);
+  ui.run(`state.attendees.forEach(attendee => { attendee.lotteryExcluded = true; });`);
+  assert.match(ui.context.renderBlacklistEditor(), /暂无可添加人员/);
+});
+
+test('blacklist add and removal use delegated events inside lottery settings', () => {
+  const ui = browser('/admin');
+  const handlers = new Map();
+  const calls = [];
+  ui.selectors.set('#adminPanel', { addEventListener: (event, handler) => handlers.set(event, handler) });
+  ui.context.changeLotteryExclusion = (id, excluded) => calls.push({ id, excluded });
+  ui.context.bindAdminEvents();
+  let prevented = false;
+  handlers.get('submit')({
+    preventDefault() { prevented = true; },
+    target: { matches: (selector) => selector === '.blacklist-add', querySelector: () => ({ value:'a' }) }
+  });
+  handlers.get('click')({ target: { closest: (selector) => selector === '[data-remove-exclusion]' ? { dataset:{ removeExclusion:'b' } } : null } });
+  assert.equal(prevented, true);
+  assert.deepEqual(calls, [{ id:'a', excluded:true }, { id:'b', excluded:false }]);
+});
+
+test('live blacklist changes refresh both editors without replacing unsaved prize fields', () => {
+  const ui = browser('/admin');
+  ui.run(`state.accessRole = 'admin'; activeAdminTab = 'prizes'; state.prizes[0].fixedWinnerIds = ['a'];`);
+  const fixed = { dataset:{ fixedEditor:'first' }, innerHTML:'', querySelector:() => ({ value:'c' }) };
+  const excluded = { innerHTML:'', querySelector:() => ({ value:'a' }) };
+  const draft = { value:'未保存的奖项名称' };
+  ui.selectors.set('#newPrizeForm', {});
+  ui.selectors.set('.prize-name', draft);
+  ui.context.document.querySelectorAll = (selector) => selector === '[data-fixed-editor]' ? [fixed] : selector === '[data-blacklist-editor]' ? [excluded] : [];
+  ui.context.connectSocket();
+  ui.events.get('state')(ui.run(`({...state, attendees:state.attendees.map(attendee => ({...attendee, lotteryExcluded:attendee.id === 'a'}))})`));
+  assert.equal(draft.value, '未保存的奖项名称');
+  assert.equal(ui.app.innerHTML, '');
+  assert.match(fixed.innerHTML, /内定人员（0）/);
+  assert.match(fixed.innerHTML, /value="c" selected/);
+  assert.match(excluded.innerHTML, /黑名单（1）/);
+  assert.match(excluded.innerHTML, /data-remove-exclusion="a"/);
+  assert.doesNotMatch(excluded.innerHTML, /<option value="a"/);
+});
+
+test('blacklist mutations retain settings drafts and unlock controls after a failed request', async () => {
+  const ui = browser('/admin');
+  ui.run(`activeAdminTab = 'prizes'; toast = () => {};`);
+  ui.context.confirm = () => false;
+  let requests = 0;
+  let refreshes = 0;
+  ui.context.api = async () => { requests += 1; throw new Error('Network unavailable'); };
+  ui.context.refreshPrizePeopleEditors = () => { refreshes += 1; };
+  await ui.context.changeLotteryExclusion('a', true);
+  assert.equal(requests, 0);
+  ui.context.confirm = () => true;
+  await ui.context.changeLotteryExclusion('a', true);
+  assert.equal(requests, 1);
+  assert.equal(refreshes, 2);
+  assert.equal(ui.run('pendingExcludedAttendees.size'), 0);
+  assert.notEqual(ui.run('state.attendees[0].lotteryExcluded'), true);
+  assert.equal(ui.app.innerHTML, '');
+});
+
+test('excluded attendees stay on the sign-in wall but never enter draw or preset candidates', () => {
+  const ui = browser();
+  ui.run(`state.attendees[0].lotteryExcluded = true; state.prizes[0].fixedWinnerIds = ['a'];`);
+  assert.deepEqual(Array.from(ui.context.availableCandidates(), (attendee) => attendee.id), ['b', 'c']);
+  ui.run('state.config.allowRepeatWinners = true;');
+  assert.deepEqual(Array.from(ui.context.availableCandidates(), (attendee) => attendee.id), ['b', 'c']);
+  assert.doesNotMatch(ui.context.renderFixedWinnerEditor(ui.run('state.prizes[0]')), /value="a"|data-remove-fixed="a"/);
+  ui.context.startDraw();
+  assert.equal(ui.run('drawState.candidates.some(attendee => attendee.id === "a")'), false);
+  assert.equal(ui.run('state.attendees.length'), 3);
+});
+
+test('live blacklist updates prune the running draw even when everyone becomes excluded', () => {
+  const ui = browser();
+  ui.context.startDraw();
+  ui.context.connectSocket();
+  ui.events.get('state')(ui.run('({...state, attendees:state.attendees.map(attendee => ({...attendee, lotteryExcluded:true}))})'));
+  assert.equal(ui.run('drawState.candidates.length'), 0);
+  assert.equal(ui.run('state.attendees.length'), 3);
+  assert.doesNotThrow(() => ui.timers[0]());
+});
+
+test('rotating the QR updates only its image, preserving the running check-in scene', () => {
+  const ui = browser('/screen/checkin');
+  const page = { style:{ setProperty() {} } };
+  const card = { style:{ left:'168px', setProperty() {} }, closest:() => page };
+  const image = { src:'/old.svg', getAttribute() { return this.src; } };
+  ui.selectors.set('.checkin-display-page', page);
+  ui.selectors.set('.qr-card', card);
+  ui.context.document.querySelectorAll = (selector) => selector === '[data-checkin-qr]' ? [image] : [];
+  ui.run('spatialRotationFrame = 42;');
+  ui.context.connectSocket();
+  ui.events.get('state')(ui.run(`({...state, checkinUrl:'http://example.test/checkin?code=new', checkinQrVersion:1})`));
+  assert.equal(ui.run('spatialRotationFrame'), 42);
+  assert.equal(ui.app.innerHTML, '');
+  assert.equal(image.src, '/api/qrcode.svg?target=' + encodeURIComponent('http://example.test/checkin?code=new'));
+  assert.equal(card.style.left, '168px');
+  ui.selectors.delete('.qr-card');
+  ui.events.get('state')(ui.run(`({...state, checkinUrl:'http://example.test/checkin?code=hidden', checkinQrVersion:2})`));
+  assert.equal(ui.run('spatialRotationFrame'), 42);
+});
+
+test('a QR-only socket update never resets lottery controls', () => {
+  const ui = browser('/screen/lottery');
+  let renders = 0;
+  ui.context.render = () => { renders += 1; };
+  ui.selectors.get('#screenCount').value = '5';
+  ui.context.connectSocket();
+  ui.events.get('state')(ui.run(`({...state, checkinUrl:'/checkin?code=new', checkinQrVersion:1})`));
+  assert.equal(renders, 0);
+  assert.equal(ui.selectors.get('#screenCount').value, '5');
+});
+
+test('QR refresh cannot roll back a newer socket update and unlocks after failures', async () => {
+  const ui = browser('/admin');
+  const button = { disabled:false };
+  ui.selectors.set('#refreshCheckinQrButton', button);
+  ui.context.confirm = () => true;
+  ui.context.toast = () => {};
+  let complete;
+  let calls = 0;
+  ui.context.api = () => { calls += 1; return new Promise((resolve) => { complete = resolve; }); };
+  const refreshing = ui.context.refreshCheckinQr();
+  await ui.context.refreshCheckinQr();
+  assert.equal(calls, 1);
+  assert.equal(button.disabled, true);
+  ui.run(`state.checkinQrVersion = 2; state.checkinUrl = '/checkin?code=newer';`);
+  complete({ checkinQrVersion:1, checkinUrl:'/checkin?code=older' });
+  await refreshing;
+  assert.equal(ui.run('state.checkinUrl'), '/checkin?code=newer');
+  assert.equal(button.disabled, false);
+  ui.context.api = async () => { throw new Error('Network unavailable'); };
+  await ui.context.refreshCheckinQr();
+  assert.equal(button.disabled, false);
+  assert.equal(ui.run('pendingQrRefresh'), false);
+  assert.equal(ui.run('state.checkinUrl'), '/checkin?code=newer');
 });
