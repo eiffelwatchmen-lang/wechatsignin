@@ -1002,10 +1002,12 @@ function paintSpatialAvatarStage(stage, attendees, mode, width, height, drawing)
   const nodes = stage.querySelectorAll('.avatar-node');
   const points = spatialAvatarPoints(attendees.length, mode);
   const motion = window.matchMedia?.('(prefers-reduced-motion: no-preference)');
-  const rotationSpeed = drawing ? 1080 : 2500;
+  // Rotation is the check-in display itself. Reduce its speed instead of freezing the wall.
+  const checkinMsPerRadian = motion?.matches === false ? 5000 : 2500;
+  const msPerRadian = drawing ? 1080 : checkinMsPerRadian;
   function drawFrame(time) {
-    const moving = motion?.matches;
-    const angle = moving ? time / rotationSpeed : 0.5;
+    const moving = !drawing || motion?.matches;
+    const angle = moving ? time / msPerRadian : 0.5;
     const sine = Math.sin(angle);
     const cosine = Math.cos(angle);
     nodes.forEach((node, index) => {

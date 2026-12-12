@@ -312,6 +312,43 @@ test('the default orbit keeps scheduling rotation frames for one, four and many 
   }
 });
 
+test('check-in sphere and orbit keep moving with reduced or unknown motion preferences', () => {
+  for (const preference of ['reduce', 'unsupported', 'unavailable']) {
+    const ui = browser('/screen/checkin');
+    if (preference !== 'unavailable') {
+      ui.context.window.matchMedia = (query) => ({
+        matches: preference === 'reduce' && query === '(prefers-reduced-motion: reduce)'
+      });
+    }
+    const frames = new Map();
+    let frameId = 0;
+    ui.context.window.requestAnimationFrame = (fn) => { frames.set(++frameId, fn); return frameId; };
+    ui.context.window.cancelAnimationFrame = (id) => frames.delete(id);
+    const nodes = Array.from({ length: 18 }, () => ({ style: {} }));
+    ui.selectors.set('#avatarStage', {
+      clientWidth: 1280, clientHeight: 720,
+      classList: { add() {}, remove() {}, toggle() {} },
+      style: { setProperty() {} },
+      querySelectorAll: () => nodes
+    });
+    ui.run(`state.attendees = Array.from({ length: 18 }, (_, i) => ({ id: String(i), name: '来宾' + i }));`);
+    for (const mode of ['orbit', 'sphere']) {
+      ui.run(`state.config.wallMode = '${mode}';`);
+      ui.context.paintAvatarStage();
+      for (const time of [3000, 3500]) {
+        assert.equal(frames.size, 1, `${preference} / ${mode} should have one active loop`);
+        const before = nodes.map((node) => node.style.transform);
+        const [id, callback] = frames.entries().next().value;
+        frames.delete(id);
+        callback(time);
+        assert.ok(nodes.every((node, i) => node.style.transform !== before[i]));
+      }
+    }
+    ui.context.stopSpatialRotation();
+    assert.equal(frames.size, 0);
+  }
+});
+
 test('a spherical draw uses the selected prize animation instead of the check-in wall layout', () => {
   const ui = browser();
   const classes = new Set();
